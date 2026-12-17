@@ -129,14 +129,14 @@ void fill_empty_filament_dev_options(DynamicPrintConfig &filament)
  * \param out               config the filament values were joined into
  * \param filament_configs  per-filament configs, in slot order
  */
-void store_filament_dev_value_counts(DynamicPrintConfig &out, const std::vector<DynamicPrintConfig> &filament_configs)
+void store_filament_dev_value_counts(DynamicPrintConfig &out, const std::vector<const DynamicPrintConfig *> &filament_configs)
 {
     std::vector<std::string> entries;
     for (const std::string &key : filament_dev_options) {
         std::string entry    = key + ':';
         bool        complete = true;
         for (size_t i = 0; i < filament_configs.size() && complete; ++i) {
-            const ConfigOption *opt = filament_configs[i].option(key);
+            const ConfigOption *opt = filament_configs[i]->option(key);
             complete = opt != nullptr && opt->is_vector();
             if (complete)
                 entry += (i == 0 ? "" : ",") + std::to_string(static_cast<const ConfigOptionVectorBase *>(opt)->size());
@@ -145,6 +145,48 @@ void store_filament_dev_value_counts(DynamicPrintConfig &out, const std::vector<
             entries.emplace_back(std::move(entry));
     }
     out.set_key_value(FILAMENT_DEV_VALUE_COUNT_KEY, new ConfigOptionStrings(std::move(entries)));
+}
+
+/**
+ * \brief Copy every slot's filament config and resolve its variants, once per distinct config
+ *
+ * Mixed filament slots repeat the presets of their components, so a project with hundreds of slots holds only a few
+ * distinct filament configs. Resolving each one once, rather than once per slot, keeps the full config's cost from
+ * growing with the mixed slots.
+ *
+ * \param resolved  receives the distinct resolved configs, which the returned pointers point into
+ * \return the resolved config of each slot, in slot order
+ */
+std::vector<const DynamicPrintConfig *> resolve_filament_configs(DynamicPrintConfig                             &out,
+                                                                 const std::vector<const DynamicPrintConfig *>  &filament_configs,
+                                                                 const std::vector<int>                         &filament_maps,
+                                                                 const std::vector<int>                         &filament_volume_maps,
+                                                                 bool                                            apply_extruder,
+                                                                 int                                             extruder_count,
+                                                                 bool                                            different_extruder,
+                                                                 int                                             extruder_volume_type_count,
+                                                                 std::vector<std::vector<NozzleVolumeType>>     &nozzle_volume_types,
+                                                                 std::vector<DynamicPrintConfig>                &resolved)
+{
+    std::map<std::tuple<const DynamicPrintConfig *, int, int>, size_t> index;
+    std::vector<size_t>                                                 slot_index(filament_configs.size());
+    for (size_t i = 0; i < filament_configs.size(); ++i) {
+        auto [it, inserted] = index.try_emplace({filament_configs[i], filament_maps[i], filament_volume_maps[i]}, resolved.size());
+        slot_index[i]       = it->second;
+        if (!inserted)
+            continue;
+        DynamicPrintConfig &cfg = resolved.emplace_back(*filament_configs[i]);
+        if (!apply_extruder)
+            fill_empty_filament_dev_options(cfg);
+        // Orca: a multi-variant filament resolves its variants on a single-variant printer too.
+        if (apply_extruder && ((extruder_count > 1) || different_extruder || cfg.has_multi_variant_filament()))
+            cfg.update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "",
+                                                   "filament_extruder_variant", 1, filament_maps[i], (NozzleVolumeType) filament_volume_maps[i]);
+    }
+    std::vector<const DynamicPrintConfig *> per_slot(filament_configs.size());
+    for (size_t i = 0; i < filament_configs.size(); ++i)
+        per_slot[i] = &resolved[slot_index[i]];
+    return per_slot;
 }
 
 /**
@@ -500,26 +542,20 @@ DynamicPrintConfig PresetBundle::construct_full_config(
             filament_configs.emplace_back(&(preset.config));
         }
 
-        std::vector<DynamicPrintConfig> filament_temp_configs;
-        filament_temp_configs.resize(num_filaments);
-        for (size_t i = 0; i < num_filaments; ++i) {
-            filament_temp_configs[i] = *(filament_configs[i]);
-            if (!apply_extruder)
-                fill_empty_filament_dev_options(filament_temp_configs[i]);
-            // Orca: a multi-variant filament resolves its variants on a single-variant printer too.
-            if (apply_extruder && ((extruder_count > 1) || different_extruder || filament_temp_configs[i].has_multi_variant_filament()))
-                filament_temp_configs[i].update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[i], (NozzleVolumeType)filament_volume_maps[i]);
-        }
+        std::vector<DynamicPrintConfig>        resolved_configs;
+        std::vector<const DynamicPrintConfig*> filament_temp_configs =
+            resolve_filament_configs(out, filament_configs, filament_maps, filament_volume_maps, apply_extruder, extruder_count,
+                                     different_extruder, extruder_volume_type_count, nozzle_volume_types, resolved_configs);
 
         // loop through options and apply them to the resulting config.
         std::vector<int> filament_variant_count(num_filaments, 1);
-        for (const t_config_option_key &key : filament_temp_configs.front().keys()) {
+        for (const t_config_option_key &key : filament_temp_configs.front()->keys()) {
             if (key == "compatible_prints" || key == "compatible_printers") continue;
             // Get a destination option.
             ConfigOption *opt_dst = out.option(key, false);
             if (opt_dst->is_scalar()) {
                 // Get an option, do not create if it does not exist.
-                const ConfigOption *opt_src = filament_temp_configs.front().option(key);
+                const ConfigOption *opt_src = filament_temp_configs.front()->option(key);
                 if (opt_src != nullptr) opt_dst->set(opt_src);
             } else {
                 // BBS
@@ -528,11 +564,11 @@ DynamicPrintConfig PresetBundle::construct_full_config(
                     if (apply_extruder) {
                         std::vector<const ConfigOption *> filament_opts(num_filaments, nullptr);
                         // Setting a vector value from all filament_configs.
-                        for (size_t i = 0; i < filament_opts.size(); ++i) filament_opts[i] = filament_temp_configs[i].option(key);
+                        for (size_t i = 0; i < filament_opts.size(); ++i) filament_opts[i] = filament_temp_configs[i]->option(key);
                         opt_vec_dst->set(filament_opts);
                     } else {
                         for (size_t i = 0; i < num_filaments; ++i) {
-                            const ConfigOptionVectorBase *filament_option = static_cast<const ConfigOptionVectorBase *>(filament_temp_configs[i].option(key));
+                            const ConfigOptionVectorBase *filament_option = static_cast<const ConfigOptionVectorBase *>(filament_temp_configs[i]->option(key));
                             if (i == 0)
                                 opt_vec_dst->set(filament_option);
                             else
@@ -6032,16 +6068,10 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
             different_settings.emplace_back(different_filament_settings);
         }
 
-        std::vector<DynamicPrintConfig> filament_temp_configs;
-        filament_temp_configs.resize(num_filaments);
-        for (size_t i = 0; i < num_filaments; ++i) {
-            filament_temp_configs[i] = *(filament_configs[i]);
-            if (!apply_extruder)
-                fill_empty_filament_dev_options(filament_temp_configs[i]);
-            // Orca: a multi-variant filament resolves its variants on a single-variant printer too.
-            if (apply_extruder && ((extruder_count > 1) || different_extruder || filament_temp_configs[i].has_multi_variant_filament()))
-                filament_temp_configs[i].update_values_to_printer_extruders(out, extruder_count, extruder_volume_type_count, nozzle_volume_types, filament_options_with_variant, "", "filament_extruder_variant", 1, filament_maps[i], (NozzleVolumeType)filament_volume_maps[i]);
-        }
+        std::vector<DynamicPrintConfig>        resolved_configs;
+        std::vector<const DynamicPrintConfig*> filament_temp_configs =
+            resolve_filament_configs(out, filament_configs, filament_maps, filament_volume_maps, apply_extruder, extruder_count,
+                                     different_extruder, extruder_volume_type_count, nozzle_volume_types, resolved_configs);
 
         // loop through options and apply them to the resulting config.
         std::vector<int> filament_variant_count(num_filaments, 1);
@@ -6052,7 +6082,7 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
             ConfigOption *opt_dst = out.option(key, false);
             if (opt_dst->is_scalar()) {
                 // Get an option, do not create if it does not exist.
-                const ConfigOption *opt_src = filament_temp_configs.front().option(key);
+                const ConfigOption *opt_src = filament_temp_configs.front()->option(key);
                 if (opt_src != nullptr)
                     opt_dst->set(opt_src);
             } else {
@@ -6063,12 +6093,12 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
                         std::vector<const ConfigOption*> filament_opts(num_filaments, nullptr);
                         // Setting a vector value from all filament_configs.
                         for (size_t i = 0; i < filament_opts.size(); ++i)
-                            filament_opts[i] = filament_temp_configs[i].option(key);
+                            filament_opts[i] = filament_temp_configs[i]->option(key);
                         opt_vec_dst->set(filament_opts);
                     }
                     else {
                         for (size_t i = 0; i < num_filaments; ++i) {
-                            const ConfigOptionVectorBase* filament_option = static_cast<const ConfigOptionVectorBase*>(filament_temp_configs[i].option(key));
+                            const ConfigOptionVectorBase* filament_option = static_cast<const ConfigOptionVectorBase*>(filament_temp_configs[i]->option(key));
                             if (i == 0)
                                 opt_vec_dst->set(filament_option);
                             else

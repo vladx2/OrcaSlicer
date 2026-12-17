@@ -451,6 +451,20 @@ TEST_CASE("A preset bundle builds its full config before its presets load", "[Pr
     CHECK(config.option<ConfigOptionStrings>("filament_type")->values == std::vector<std::string>{ "PETG" });
 }
 
+// Mixed filament slots repeat the presets of their components, and the full config resolves each distinct preset once.
+TEST_CASE("The full config gives every filament slot its own preset's values when slots repeat presets", "[Preset][Bundle]")
+{
+    PresetBundle bundle;
+    add_inmemory_preset(bundle.filaments, "PLA A").config.set_key_value("filament_type", new ConfigOptionStrings({"PLA"}));
+    add_inmemory_preset(bundle.filaments, "PETG B").config.set_key_value("filament_type", new ConfigOptionStrings({"PETG"}));
+    bundle.filament_presets = {"PLA A", "PETG B", "PLA A", "PETG B", "PETG B", "PLA A"};
+
+    const DynamicPrintConfig config = bundle.full_config();
+
+    CHECK(config.option<ConfigOptionStrings>("filament_type")->values ==
+          std::vector<std::string>{"PLA", "PETG", "PLA", "PETG", "PETG", "PLA"});
+}
+
 // A per-variant key that no profile in the chain sets keeps the length of the one-nozzle root. The
 // inherited printer must still have a value for every variant in its own variant list.
 TEST_CASE("An inherited printer's per-variant values cover every variant it lists", "[Preset][Bundle][Regression]")
