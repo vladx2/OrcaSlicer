@@ -2,6 +2,7 @@
 #define slic3r_MultiMaterialSegmentation_hpp_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -21,6 +22,7 @@ class PrintConfig;
 class PrintObjectConfig;
 class PrintRegionConfig;
 class FacetsAnnotation;
+enum class EnforcerBlockerType : uint16_t;
 
 using ExPolygons = std::vector<ExPolygon>;
 
@@ -47,10 +49,11 @@ struct ModelVolumeFacetsInfo {
     const bool              replace_default_extruder;
 };
 
-// Returns segmentation based on painting in segmentation gizmos.
+// Returns segmentation based on painting in segmentation gizmos: per layer, one entry for each of facets_states but
+// the first, which is the unpainted state.
 std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject                                               &print_object,
                                                               const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
-                                                              size_t                                                           num_facets_states,
+                                                              const std::vector<EnforcerBlockerType>                          &facets_states,
                                                               float                                                            segmentation_max_width,
                                                               float                                                            segmentation_interlocking_depth,
                                                               bool                                                             segmentation_interlocking_beam,

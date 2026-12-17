@@ -7,10 +7,12 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/MultiMaterialSegmentation.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Surface.hpp"
@@ -139,4 +141,57 @@ TEST_CASE("The maximum width of a segmented region limits how deep side paint re
             painted.merge(get_extents(region->slices.surfaces));
     REQUIRE(painted.defined);
     CHECK_THAT(unscale<double>(painted.size().x()), Catch::Matchers::WithinAbs(expected_depth, 0.1));
+}
+
+TEST_CASE("Segmentation gives each painted filament its own entry among many filaments", "[MultiMaterialSegmentation]")
+{
+    // 400 filaments with the -X side painted with filament 7 and the +X side with filament 300: segmentation keeps one
+    // entry per filament, with paint only in the entries of the two filaments used.
+    constexpr size_t num_filaments = 400;
+    DynamicPrintConfig config = Test::multifilament_config(num_filaments, {
+        {"layer_height", "0.2"},
+        {"initial_layer_print_height", "0.2"},
+        {"gcode_comments", "1"}, // Match init_print so the second apply changes only the model.
+    });
+
+    Print print;
+    Model model;
+    Test::init_print({TriangleMesh(its_make_cube(20, 20, 4))}, print, model, config);
+    ModelVolume        &volume = *model.objects.front()->volumes.front();
+    const TriangleMesh &mesh   = volume.mesh();
+    const BoundingBoxf3 bbox   = mesh.bounding_box();
+    TriangleSelector    selector(mesh);
+    for (int i = 0; i < int(mesh.its.indices.size()); ++i) {
+        bool min_x = true, max_x = true;
+        for (int j = 0; j < 3; ++j) {
+            const double x = mesh.its.vertices[mesh.its.indices[i][j]].x();
+            min_x = min_x && std::abs(x - bbox.min.x()) < EPSILON;
+            max_x = max_x && std::abs(x - bbox.max.x()) < EPSILON;
+        }
+        if (min_x)
+            selector.set_facet(i, EnforcerBlockerType(7));
+        else if (max_x)
+            selector.set_facet(i, EnforcerBlockerType(300));
+    }
+    REQUIRE(volume.mmu_segmentation_facets.set(selector));
+    print.apply(model, config);
+
+    REQUIRE(print.objects().size() == 1);
+    PrintObject &object = *print.get_object(0);
+    object.slice();
+    REQUIRE(object.layers().size() == 20);
+
+    const std::vector<std::vector<ExPolygons>> segmentation = multi_material_segmentation_by_painting(object, [] {});
+    REQUIRE(segmentation.size() == 20);
+    for (const std::vector<ExPolygons> &layer : segmentation) {
+        REQUIRE(layer.size() == num_filaments);
+        size_t other_filaments_painted = 0;
+        for (size_t filament_idx = 0; filament_idx < num_filaments; ++filament_idx)
+            if (filament_idx != 6 && filament_idx != 299 && !layer[filament_idx].empty())
+                ++other_filaments_painted;
+        CHECK(other_filaments_painted == 0);
+    }
+    // The unpainted top and bottom faces take the shell layers, so the side paint reaches the layers between them.
+    CHECK(layers_with_filament(object, 7) > 0);
+    CHECK(layers_with_filament(object, 300) > 0);
 }

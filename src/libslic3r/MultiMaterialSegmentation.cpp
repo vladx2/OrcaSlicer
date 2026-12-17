@@ -19,6 +19,7 @@
 #include "Utils.hpp"
 #include "PrintConfig.hpp"
 #include "TriangleMeshSlicer.hpp"
+#include "TriangleSelector.hpp"
 #include "Surface.hpp"
 #include "libslic3r.h"
 
@@ -46,7 +47,6 @@
 #include <queue>
 #include "SurfaceCollection.hpp"
 
-namespace Slic3r { enum class EnforcerBlockerType : uint16_t; }
 
 //#define MM_SEGMENTATION_DEBUG_GRAPH
 //#define MM_SEGMENTATION_DEBUG_REGIONS
@@ -1247,10 +1247,11 @@ static int color_penetration_layers(const ConfigOptionInt &penetration_layers, c
 static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_layers(const PrintObject                                               &print_object,
                                                                                       const std::vector<ExPolygons>                                   &input_expolygons,
                                                                                       const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
-                                                                                      const size_t                                                     num_facets_states,
+                                                                                      const std::vector<EnforcerBlockerType>                          &facets_states,
                                                                                       const std::function<void()>                                     &throw_on_cancel_callback)
 {
     BOOST_LOG_TRIVIAL(debug) << "Print object segmentation - Segmentation of top and bottom layers in parallel - Begin";
+    const size_t num_facets_states = facets_states.size();
     const size_t num_layers    = input_expolygons.size();
     const ConstLayerPtrsAdaptor layers = print_object.layers();
 
@@ -1277,7 +1278,7 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
             if (mv->is_model_part()) {
                 const Transform3d volume_trafo = object_trafo * mv->get_matrix();
                 for (size_t extruder_idx = 0; extruder_idx < num_facets_states; ++extruder_idx) {
-                    const indexed_triangle_set painted = extract_facets_info(*mv).facets_annotation.get_facets_strict(*mv, EnforcerBlockerType(extruder_idx));
+                    const indexed_triangle_set painted = extract_facets_info(*mv).facets_annotation.get_facets_strict(*mv, facets_states[extruder_idx]);
 #ifdef MM_SEGMENTATION_DEBUG_TOP_BOTTOM
                     {
                         static int iRun = 0;
@@ -1487,7 +1488,7 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
         }
     };
 
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_layers), [&num_layers, &num_facets_states, &layer_color_stat, &top_raw, &triangles_by_color_top,
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, num_layers), [&num_layers, &num_facets_states, &facets_states, &layer_color_stat, &top_raw, &triangles_by_color_top,
                                                                   &throw_on_cancel_callback, &bottom_raw, &triangles_by_color_bottom, &project_to_shells,
                                                                   &shell_triangles_by_color_top, &shell_triangles_by_color_bottom](const tbb::blocked_range<size_t> &range) {
         for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
@@ -1495,7 +1496,7 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
             // projects onto a single layer, which otherwise did all of its colours on one thread.
             tbb::parallel_for(size_t(0), size_t(num_facets_states), [&](size_t color_idx) {
                 throw_on_cancel_callback();
-                LayerColorStat stat = layer_color_stat(layer_idx, color_idx);
+                LayerColorStat stat = layer_color_stat(layer_idx, size_t(facets_states[color_idx]));
                 if (std::vector<Polygons> &top = top_raw[color_idx]; ! top.empty() && ! top[layer_idx].empty())
                     if (ExPolygons top_ex = union_ex(top[layer_idx]); ! top_ex.empty()) {
                         // Clean up thin projections. They are not printable anyways.
@@ -2212,9 +2213,10 @@ static std::vector<std::vector<ExPolygons>> segment_layers_by_painted_contours(c
                                                                                const std::vector<BoundingBox>                                  &layer_bboxes,
                                                                                const std::vector<const ModelVolume *>                          &painted_volumes,
                                                                                const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
-                                                                               const size_t                                                     num_facets_states,
+                                                                               const std::vector<EnforcerBlockerType>                          &facets_states,
                                                                                const std::function<void()>                                     &throw_on_cancel_callback)
 {
+    const size_t                          num_facets_states = facets_states.size();
     const size_t                          num_layers = input_expolygons.size();
     std::vector<std::vector<ExPolygons>>  segmented_regions(num_layers, std::vector<ExPolygons>(num_facets_states));
     std::vector<std::vector<PaintedLine>> painted_lines(num_layers);
@@ -2246,10 +2248,10 @@ static std::vector<std::vector<ExPolygons>> segment_layers_by_painted_contours(c
     const Transform3d object_trafo = print_object.trafo_sliced();
     for (const ModelVolume *mv : painted_volumes) {
         const ModelVolumeFacetsInfo facets_info = extract_facets_info(*mv);
-        tbb::parallel_for(tbb::blocked_range<size_t>(1, num_facets_states), [&mv, &object_trafo, &facets_info, &layers, &edge_grids, &painted_lines, &painted_lines_mutex, &input_expolygons, &throw_on_cancel_callback](const tbb::blocked_range<size_t> &range) {
+        tbb::parallel_for(tbb::blocked_range<size_t>(1, num_facets_states), [&mv, &object_trafo, &facets_info, &facets_states, &layers, &edge_grids, &painted_lines, &painted_lines_mutex, &input_expolygons, &throw_on_cancel_callback](const tbb::blocked_range<size_t> &range) {
             for (size_t extruder_idx = range.begin(); extruder_idx < range.end(); ++extruder_idx) {
                 throw_on_cancel_callback();
-                const indexed_triangle_set custom_facets = facets_info.facets_annotation.get_facets(*mv, EnforcerBlockerType(extruder_idx));
+                const indexed_triangle_set custom_facets = facets_info.facets_annotation.get_facets(*mv, facets_states[extruder_idx]);
                 if (custom_facets.indices.empty())
                     continue;
 
@@ -2429,13 +2431,14 @@ static std::vector<std::vector<ExPolygons>> segment_layers_by_painted_contours(c
 
 std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject                                               &print_object,
                                                               const std::function<ModelVolumeFacetsInfo(const ModelVolume &)> &extract_facets_info,
-                                                              const size_t                                                     num_facets_states,
+                                                              const std::vector<EnforcerBlockerType>                          &facets_states,
                                                               const float                                                      segmentation_max_width,
                                                               const float                                                      segmentation_interlocking_depth,
                                                               const bool                                                       segmentation_interlocking_beam,
                                                               const IncludeTopAndBottomLayers                                  include_top_and_bottom_layers,
                                                               const std::function<void()>                                     &throw_on_cancel_callback)
 {
+    const size_t                          num_facets_states = facets_states.size();
     const size_t                          num_layers    = print_object.layers().size();
     const ConstLayerPtrsAdaptor           layers = print_object.layers();
     std::vector<ExPolygons>               input_expolygons(num_layers);
@@ -2476,7 +2479,7 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject 
         if (mv->is_model_part())
             model_parts.push_back(mv);
     std::vector<std::vector<ExPolygons>> segmented_regions = segment_layers_by_painted_contours(print_object, input_expolygons, layer_bboxes, model_parts,
-                                                                                               extract_facets_info, num_facets_states, throw_on_cancel_callback);
+                                                                                               extract_facets_info, facets_states, throw_on_cancel_callback);
     throw_on_cancel_callback();
 
     if ((segmentation_max_width > 0.f || segmentation_interlocking_depth > 0.f) && !segmentation_interlocking_beam) {
@@ -2487,7 +2490,7 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject 
     // The first index is extruder number (includes default extruder), and the second one is layer number
     std::vector<std::vector<ExPolygons>> top_and_bottom_layers;
     if (include_top_and_bottom_layers == IncludeTopAndBottomLayers::Yes) {
-        top_and_bottom_layers = segmentation_top_and_bottom_layers(print_object, input_expolygons, extract_facets_info, num_facets_states, throw_on_cancel_callback);
+        top_and_bottom_layers = segmentation_top_and_bottom_layers(print_object, input_expolygons, extract_facets_info, facets_states, throw_on_cancel_callback);
         throw_on_cancel_callback();
     }
 
@@ -2509,21 +2512,43 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject 
 // Returns multi-material segmentation based on painting in multi-material segmentation gizmo
 std::vector<std::vector<ExPolygons>> multi_material_segmentation_by_painting(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback) {
     // apply_mm_segmentation() reads one entry per filament_diameter, and filament_colour can be shorter.
-    const size_t num_facets_states  = print_object.print()->config().filament_diameter.size() + 1;
+    const size_t num_filaments      = print_object.print()->config().filament_diameter.size();
     const float  max_width          = float(print_object.config().mmu_segmented_region_max_width.value);
     const float  interlocking_depth = float(print_object.config().mmu_segmented_region_interlocking_depth.value);
     const bool   interlocking_beam  = print_object.config().interlocking_beam.value;
+
+    // Segment only the states painted on the object, so the cost follows the colors used rather than the filament count.
+    // Paint with a state above the filament count is not segmented, as before.
+    std::vector<bool> painted(num_filaments + 1, false);
+    for (const ModelVolume *mv : print_object.model_object()->volumes)
+        if (mv->is_model_part() && mv->is_mm_painted()) {
+            const std::vector<bool> &used_states = mv->mmu_segmentation_facets.get_data().used_states;
+            for (size_t state = 1; state < std::min(used_states.size(), painted.size()); ++state)
+                painted[state] = painted[state] || used_states[state];
+        }
+    std::vector<EnforcerBlockerType> facets_states{EnforcerBlockerType::NONE};
+    for (size_t state = 1; state < painted.size(); ++state)
+        if (painted[state])
+            facets_states.push_back(EnforcerBlockerType(state));
 
     const auto extract_facets_info = [](const ModelVolume &mv) -> ModelVolumeFacetsInfo {
         return {mv.mmu_segmentation_facets, mv.is_mm_painted(), false};
     };
 
-    return segmentation_by_painting(print_object, extract_facets_info, num_facets_states, max_width, interlocking_depth, interlocking_beam, IncludeTopAndBottomLayers::Yes, throw_on_cancel_callback);
+    std::vector<std::vector<ExPolygons>> by_painted_state = segmentation_by_painting(print_object, extract_facets_info, facets_states, max_width, interlocking_depth,
+                                                                                     interlocking_beam, IncludeTopAndBottomLayers::Yes, throw_on_cancel_callback);
+    // Spread the painted states back to one entry per filament.
+    std::vector<std::vector<ExPolygons>> segmentation(by_painted_state.size(), std::vector<ExPolygons>(num_filaments));
+    for (size_t layer_idx = 0; layer_idx < by_painted_state.size(); ++layer_idx)
+        for (size_t state_idx = 1; state_idx < facets_states.size(); ++state_idx)
+            segmentation[layer_idx][size_t(facets_states[state_idx]) - 1] = std::move(by_painted_state[layer_idx][state_idx - 1]);
+    return segmentation;
 }
 
 // Returns fuzzy skin segmentation based on painting in fuzzy skin segmentation gizmo
 std::vector<std::vector<ExPolygons>> fuzzy_skin_segmentation_by_painting(const PrintObject &print_object, const std::function<void()> &throw_on_cancel_callback) {
-    const size_t num_facets_states = 2; // Unpainted facets and facets painted with fuzzy skin.
+    // Unpainted facets and facets painted with fuzzy skin.
+    const std::vector<EnforcerBlockerType> facets_states{EnforcerBlockerType::NONE, EnforcerBlockerType::ENFORCER};
 
     const auto extract_facets_info = [](const ModelVolume &mv) -> ModelVolumeFacetsInfo {
         return {mv.fuzzy_skin_facets, mv.is_fuzzy_skin_painted(), false};
@@ -2537,7 +2562,7 @@ std::vector<std::vector<ExPolygons>> fuzzy_skin_segmentation_by_painting(const P
         max_external_perimeter_width = std::max<float>(max_external_perimeter_width, region.flow(print_object, frExternalPerimeter, print_object.config().layer_height).width());
     }
 
-    return segmentation_by_painting(print_object, extract_facets_info, num_facets_states, max_external_perimeter_width, 0.f, false, IncludeTopAndBottomLayers::No, throw_on_cancel_callback);
+    return segmentation_by_painting(print_object, extract_facets_info, facets_states, max_external_perimeter_width, 0.f, false, IncludeTopAndBottomLayers::No, throw_on_cancel_callback);
 }
 
 // Projects the painted top / bottom surfaces of a painted modifier down / up through its slices.
@@ -2628,7 +2653,8 @@ std::vector<ExPolygons> painted_modifier_segmentation(const PrintObject         
         return {mv.painted_modifier_facets, true, false};
     };
     std::vector<std::vector<ExPolygons>> segmented = segment_layers_by_painted_contours(print_object, input_expolygons, layer_bboxes, {&painted_modifier},
-                                                                                       extract_facets_info, 2, throw_on_cancel_callback);
+                                                                                       extract_facets_info, {EnforcerBlockerType::NONE, EnforcerBlockerType::ENFORCER},
+                                                                                       throw_on_cancel_callback);
     if (painted_modifier.painted_modifier_depth > 0.f)
         cut_segmented_layers(input_expolygons, segmented, float(scale_(painted_modifier.painted_modifier_depth)), 0.f, throw_on_cancel_callback);
 
