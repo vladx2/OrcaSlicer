@@ -155,6 +155,45 @@ void WKWebView_setTransparentBackground(void * web)
     [webView registerForDraggedTypes: @[NSFilenamesPboardType]];
 }
 
+static char page_handles_drops_key;
+static char dropped_files_key;
+
+void WKWebView_setPageHandlesDrops(void * web)
+{
+    if (web)
+        objc_setAssociatedObject((WKWebView*)web, &page_handles_drops_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static bool page_handles_drops(WKWebView * web)
+{
+    return [objc_getAssociatedObject(web, &page_handles_drops_key) boolValue];
+}
+
+// The files of the drop in progress on `web`, or nil to forget them.
+static void set_dropped_files(WKWebView * web, NSArray<NSURL*> * files)
+{
+    objc_setAssociatedObject(web, &dropped_files_key, files, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+bool WKWebView_isDroppedFileLoad(void * web, wxString const & url)
+{
+    if (!web)
+        return false;
+    WKWebView *        webView = (WKWebView*)web;
+    NSArray<NSURL*> *  files   = objc_getAssociatedObject(webView, &dropped_files_key);
+    NSURL *            target  = [NSURL URLWithString:wxCFStringRef(url).AsNSString()];
+    if (files == nil || target == nil || !target.isFileURL)
+        return false;
+    NSString * path = target.URLByStandardizingPath.path;
+    for (NSURL * file in files) {
+        if ([file.URLByStandardizingPath.path isEqualToString:path]) {
+            set_dropped_files(webView, nil);
+            return true;
+        }
+    }
+    return false;
+}
+
 // Force a WKWebView to re-lay-out and repaint. Needed for chrome-less popups: the window is
 // transparent, so a WKWebView whose layer has no pending frame leaves the whole window invisible
 // until the user generates input (scroll/arrow). setNeedsDisplay alone does not always reach the
@@ -218,23 +257,39 @@ void openFolderForFile(wxString const & file)
     method_exchangeImplementations(performDragOperation, performDragOperation2);
 }
 
+// After the exchange in +load, sending one of the "2" selectors runs WebKit's own implementation.
+
 - (NSDragOperation)draggingEntered2:(id<NSDraggingInfo>)sender
 {
+    if (Slic3r::GUI::page_handles_drops(self)) {
+        Slic3r::GUI::set_dropped_files(self, nil);
+        return [self draggingEntered2:sender];
+    }
     return NSDragOperationCopy;
 }
 
 - (NSDragOperation)draggingUpdated2:(id<NSDraggingInfo>)sender
 {
+    if (Slic3r::GUI::page_handles_drops(self))
+        return [self draggingUpdated2:sender];
     return NSDragOperationCopy;
 }
 
 - (BOOL)prepareForDragOperation2:(id<NSDraggingInfo>)info
 {
+    if (Slic3r::GUI::page_handles_drops(self))
+        return [self prepareForDragOperation2:info];
     return TRUE;
 }
 
 - (BOOL)performDragOperation2:(id<NSDraggingInfo>)info
 {
+    if (Slic3r::GUI::page_handles_drops(self)) {
+        // WebKit loads a dropped file the page did not take; WKWebView_isDroppedFileLoad() recognises that load.
+        Slic3r::GUI::set_dropped_files(self, [[info draggingPasteboard] readObjectsForClasses:@[ [NSURL class] ]
+                                                                                       options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}]);
+        return [self performDragOperation2:info];
+    }
     NSURL* url = [NSURL URLFromPasteboard:[info draggingPasteboard]];
     if (!url) {
         return FALSE;

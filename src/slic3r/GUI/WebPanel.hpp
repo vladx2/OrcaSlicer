@@ -39,6 +39,7 @@ protected:
 
 private:
     void on_load_event(wxWebViewEvent& event);
+    void on_navigating(wxWebViewEvent& event);
     void on_navigated(wxWebViewEvent& event);
     void on_script_message(wxWebViewEvent& event);
     void on_webview_recreated(wxCommandEvent& event);

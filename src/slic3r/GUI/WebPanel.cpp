@@ -4,6 +4,7 @@
 #include "Widgets/WebHosting.hpp"
 #include "Widgets/WebView.hpp"
 #include "Widgets/WebViewHostDialog.hpp"
+#include "slic3r/Utils/MacDarkMode.hpp"
 
 #include <boost/log/trivial.hpp>
 
@@ -28,11 +29,16 @@ WebPanel::WebPanel(wxWindow* parent, const char* bridge_script)
     // Never null: WebView::CreateWebView substitutes a placeholder view when no backend is available.
     m_browser = WebView::CreateWebView(this, web_hosting::bootstrap_url());
     m_browser->SetBackgroundColour(GetBackgroundColour());
+#ifdef __APPLE__
+    // Plugin pages handle their own file drops (dragenter/dragover/drop), as in any browser.
+    WKWebView_setPageHandlesDrops(m_browser->GetNativeBackend());
+#endif
     m_browser->AddUserScript(wxString::FromUTF8(WebViewHostDialog::theme_user_script()));
     m_browser->AddUserScript(wxString::FromUTF8(WebViewHostDialog::element_defaults_user_script()));
     m_browser->AddUserScript(wxString::FromUTF8(bridge_script));
     m_browser->Bind(wxEVT_WEBVIEW_LOADED, &WebPanel::on_load_event, this);
     m_browser->Bind(wxEVT_WEBVIEW_ERROR, &WebPanel::on_load_event, this);
+    m_browser->Bind(wxEVT_WEBVIEW_NAVIGATING, &WebPanel::on_navigating, this);
     m_browser->Bind(wxEVT_WEBVIEW_NAVIGATED, &WebPanel::on_navigated, this);
     m_browser->Bind(wxEVT_WEBVIEW_SCRIPT_MESSAGE_RECEIVED, &WebPanel::on_script_message, this);
     m_browser->Bind(EVT_WEBVIEW_RECREATED, &WebPanel::on_webview_recreated, this);
@@ -63,6 +69,18 @@ void WebPanel::on_load_event(wxWebViewEvent& event)
     }
     if (loaded)
         m_content_navigated = false;
+    event.Skip();
+}
+
+void WebPanel::on_navigating(wxWebViewEvent& event)
+{
+#ifdef __APPLE__
+    // A file dropped where the page did not take it: WebKit would show it in place of the page.
+    if (WKWebView_isDroppedFileLoad(m_browser->GetNativeBackend(), event.GetURL())) {
+        event.Veto();
+        return;
+    }
+#endif
     event.Skip();
 }
 

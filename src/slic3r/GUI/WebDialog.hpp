@@ -77,6 +77,7 @@ protected:
 
 private:
     void on_bootstrap_event(wxWebViewEvent& event);
+    void on_navigating(wxWebViewEvent& event);
     void on_navigated(wxWebViewEvent& event);
     void load_page_html();
     void on_close_window(wxCloseEvent& event);
