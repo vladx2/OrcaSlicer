@@ -4962,7 +4962,8 @@ void SelectMachineDialog::update_show_status(MachineObject* obj_)
     // shows the actual count.
     int max_color = obj_->get_max_filament_color_count();
     if (max_color < 16) max_color = 16;
-    if (wxGetApp().preset_bundle->filament_presets.size() > (size_t)max_color && m_print_type != PrintFromType::FROM_SDCARD_VIEW) {
+    // Mixed-color filaments print from their physical components and take no slot of their own on the printer.
+    if (wxGetApp().preset_bundle->num_physical_filaments() > (size_t)max_color && m_print_type != PrintFromType::FROM_SDCARD_VIEW) {
         if (!obj_->is_enable_ams_np && !obj_->is_enable_np)
         {
             show_status(PrintDialogStatus::PrintStatusColorQuantityExceed, {wxString::Format("%d", max_color)});

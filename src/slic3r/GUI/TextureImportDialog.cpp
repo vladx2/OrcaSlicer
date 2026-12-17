@@ -19,6 +19,7 @@
 #include "Widgets/StateColor.hpp"
 #include "Widgets/StaticLine.hpp"
 #include "libslic3r/ColorDecomposeRecipe.hpp"
+#include "libslic3r/libslic3r.h"
 #include "libslic3r/MeshRepair.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 
@@ -2085,11 +2086,11 @@ void TextureImportDialog::build_params_panel(wxWindow* parent, wxSizer* sizer)
     sizer->Add(color_header_sizer, 0, wxBOTTOM, FromDIP(4));
 
     wxBoxSizer* color_slider_sizer = new wxBoxSizer(wxHORIZONTAL);
-    m_color_slider = new AccentSlider(parent, m_param_color_count, 1, (int)max_filament_count());
+    m_color_slider = new AccentSlider(parent, m_param_color_count, 1, (int)max_color_count());
     m_color_spin = new SpinInput(parent, wxString::Format("%d", m_param_color_count),
                                  wxEmptyString, wxDefaultPosition,
                                  wxSize(FromDIP(60), FromDIP(28)),
-                                 wxTE_PROCESS_ENTER, 1, (int)max_filament_count(), m_param_color_count);
+                                 wxTE_PROCESS_ENTER, 1, (int)max_color_count(), m_param_color_count);
 
     m_color_slider->Bind(wxEVT_SLIDER, &TextureImportDialog::on_color_slider_changed, this);
     m_color_spin->Bind(wxEVT_SPINCTRL, &TextureImportDialog::on_color_spin_changed, this);
@@ -2441,7 +2442,7 @@ void TextureImportDialog::on_computation_complete(wxCommandEvent&)
     }
 
     int actual_colors = (int)m_painted.cluster_colors.size();
-    if (actual_colors >= 2 && actual_colors <= (int)max_filament_count()) {
+    if (actual_colors >= 2 && actual_colors <= (int)max_color_count()) {
         set_color_count_value(actual_colors, true);
     }
 
@@ -2691,6 +2692,11 @@ void TextureImportDialog::restore_current_match_order(const std::vector<Slic3r::
 size_t TextureImportDialog::max_filament_count() const
 {
     return static_cast<size_t>(EnforcerBlockerType::ExtruderMax);
+}
+
+size_t TextureImportDialog::max_color_count() const
+{
+    return std::min(max_filament_count(), MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER);
 }
 
 bool TextureImportDialog::can_add_virtual_filament() const

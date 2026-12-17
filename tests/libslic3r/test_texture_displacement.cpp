@@ -2881,7 +2881,7 @@ TEST_CASE("Baking twice keeps the mesh closed and carries the first bake's colou
     {
         const TriangleMesh mesh(second);
         TriangleSelector   selector(mesh);
-        const std::vector<uint8_t> carried = transfer_facet_paint(first, painted_first, second);
+        const std::vector<uint16_t> carried = transfer_facet_paint(first, painted_first, second);
         REQUIRE(carried.size() == second.indices.size());
         for (size_t i = 0; i < carried.size(); ++i)
             if (carried[i] != 0)
@@ -3481,7 +3481,7 @@ TEST_CASE("facet paint is carried onto a rebuilt mesh by each facet's foot point
     for (Vec3f &v : lifted.vertices)
         v.z() += 0.5f;
 
-    const std::vector<uint8_t> state = transfer_facet_paint(coarse, paint, lifted);
+    const std::vector<uint16_t> state = transfer_facet_paint(coarse, paint, lifted);
     REQUIRE(state.size() == lifted.indices.size());
 
     size_t left = 0, right = 0;
@@ -3524,7 +3524,7 @@ TEST_CASE("an unpainted part of the source carries no paint onto the rebuilt mes
             painter.set_facet(int(t), EnforcerBlockerType::Extruder3);
     }
 
-    const std::vector<uint8_t> state = transfer_facet_paint(coarse, painter.serialize(), coarse);
+    const std::vector<uint16_t> state = transfer_facet_paint(coarse, painter.serialize(), coarse);
     REQUIRE(state.size() == coarse.indices.size());
     for (size_t t = 0; t < coarse.indices.size(); ++t) {
         const stl_triangle_vertex_indices &tri = coarse.indices[t];

@@ -215,7 +215,7 @@ void TextureDisplacementBakeJob::finalize(bool canceled, std::exception_ptr &ept
                                                                 &volume->mmu_segmentation_facets,
                                                                 &volume->fuzzy_skin_facets };
                 for (size_t ch = 0; ch < target.size(); ++ch) {
-                    const std::vector<uint8_t> state =
+                    const std::vector<uint16_t> state =
                         transfer_facet_paint(input.base_mesh, before[ch], volume->mesh().its);
                     // Nothing was painted in this channel, or there is nothing to paint it onto: either
                     // way the annotation must not keep describing the mesh that is gone.

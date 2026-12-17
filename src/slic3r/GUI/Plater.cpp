@@ -6039,8 +6039,10 @@ bool Sidebar::load_filament_in_tab(size_t filament_id)
 
 void Sidebar::add_custom_filament(wxColour new_col, const std::string& preset_name, bool /*skip_preset_validation*/) {
     if (is_new_project_in_gcode3mf()) { return; }
+    // combos_filament lists the physical filaments, which MAXIMUM_EXTRUDER_NUMBER caps; the slot list also
+    // holds the mixed-color filaments, and every slot has to stay paintable.
     if (p->combos_filament.size() >= MAXIMUM_EXTRUDER_NUMBER) return;
-    if (wxGetApp().preset_bundle->filament_presets.size() >= MAXIMUM_EXTRUDER_NUMBER) return;
+    if (wxGetApp().preset_bundle->filament_presets.size() >= size_t(EnforcerBlockerType::ExtruderMax)) return;
 
     // Mixed-color slots are kept at the tail of the filament arrays, so a new physical
     // filament has to be inserted just after the last physical one rather than appended.

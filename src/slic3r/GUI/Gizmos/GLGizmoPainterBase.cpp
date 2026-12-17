@@ -1565,12 +1565,15 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
 void TriangleSelectorPatch::update_triangles_per_type()
 {
     //BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", enter");
-    m_triangle_patches.resize((int)EnforcerBlockerType::ExtruderMax + 1);
-    for (int i = 0; i < m_triangle_patches.size(); i++) {
-        auto& patch = m_triangle_patches[i];
-        patch.type = (EnforcerBlockerType)i;
-        patch.triangle_indices.reserve(m_triangles.size() / 3);
-    }
+    // One patch per state up to the highest one painted, each grown as its triangles come: reserving room
+    // for every leaf in every possible state would take EnforcerBlockerType::ExtruderMax times the mesh.
+    int max_state = 0;
+    for (const Triangle& triangle : m_triangles)
+        if (triangle.valid() && !triangle.is_split())
+            max_state = std::max(max_state, int(triangle.get_state()));
+    m_triangle_patches.resize(max_state + 1);
+    for (int i = 0; i < m_triangle_patches.size(); i++)
+        m_triangle_patches[i].type = (EnforcerBlockerType)i;
 
     bool using_wireframe = (m_need_wireframe && wxGetApp().plater()->is_wireframe_enabled() && wxGetApp().plater()->is_show_wireframe()) ? true : false;
 

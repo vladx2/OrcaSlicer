@@ -736,9 +736,9 @@ bool sample_layer_color(const DecodedHeightTexture &texture, const TextureDispla
 //
 // Returns an empty vector when `src_paint` is empty or either mesh is - the caller then has nothing to
 // carry, which is not the same as "carry nothing".
-std::vector<uint8_t> transfer_facet_paint(const indexed_triangle_set                    &src_mesh,
-                                         const TriangleSelector::TriangleSplittingData &src_paint,
-                                         const indexed_triangle_set                    &dst_mesh);
+std::vector<uint16_t> transfer_facet_paint(const indexed_triangle_set                    &src_mesh,
+                                          const TriangleSelector::TriangleSplittingData &src_paint,
+                                          const indexed_triangle_set                    &dst_mesh);
 
 // Area-weighted centroid and average normal of a layer's currently painted patch, in mesh-local
 // coordinates - the same measurements build_texture_displacement() uses to pick its dominant

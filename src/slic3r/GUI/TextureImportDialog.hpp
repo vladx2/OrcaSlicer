@@ -269,6 +269,8 @@ private:
                                     const std::vector<int>& component_dialog_indices,
                                     const std::vector<int>& ratios);
     size_t max_filament_count() const;
+    // How many colors the import may cluster the texture into, each becoming a filament.
+    size_t max_color_count() const;
     bool can_add_virtual_filament() const;
     // Recomputes m_drop_warning_label visibility from m_filaments_dropped and
     // m_state. Safe to call whether or not the label has been created yet.

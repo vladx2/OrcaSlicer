@@ -10,6 +10,7 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Color.hpp"
 #include "libslic3r/FilamentMixer.hpp"
+#include "libslic3r/libslic3r.h"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/MeshBoolean.hpp"
 #include "libslic3r/Model.hpp"
@@ -319,9 +320,11 @@ TriangleSelector::TriangleSplittingData remap_texture_paint_spatial(
 // entry to fill.
 constexpr int PALETTE_LUT_EDGE = 24;
 
-// The shaded preview shader's palette arrays. The palette itself stays within the paint mask's
-// EnforcerBlockerType::ExtruderMax states, since every entry has to become a filament.
+// The shaded preview shader's palette arrays. The palette itself stays within
+// MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER filaments and mixes, since every entry has to become a filament.
 constexpr int PALETTE_MAX_ENTRIES = 64;
+static_assert(MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER <= size_t(PALETTE_MAX_ENTRIES),
+              "the shaded preview must hold every palette entry a bake can use");
 
 // A mix is an interleave that only reads as its colour from a distance; up close it is stripes. So it
 // is spent only where it beats the nearest single filament by this much (CIEDE2000). Two is about
@@ -5816,7 +5819,7 @@ const std::vector<GLGizmoTextureDisplacement::PaletteEntry> &GLGizmoTextureDispl
     }
     if (mixing && !m_mix_ranking)
         m_mix_ranking = rank_mixes(m_palette_filaments, mix_targets(mv->texture_displacement_layers),
-                                   int(EnforcerBlockerType::ExtruderMax) - int(m_palette_filaments.size()));
+                                   int(MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER) - int(m_palette_filaments.size()));
 
     // Which mixes the project can still print: those it has a fixed slot for, plus as many new ones as
     // there are free slots.
@@ -5872,9 +5875,9 @@ std::vector<ColorRGBA> GLGizmoTextureDisplacement::filament_palette()
         if (is_mixed == nullptr || i >= is_mixed->values.size() || !is_mixed->values[i])
             palette.push_back(all[i]);
 
-    // A paint mask can only name so many states, and every mix spends one beside these.
-    if (palette.size() > size_t(EnforcerBlockerType::ExtruderMax))
-        palette.resize(size_t(EnforcerBlockerType::ExtruderMax));
+    // A palette names only so many filaments, and every mix spends one beside these.
+    if (palette.size() > MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER)
+        palette.resize(MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER);
     return palette;
 }
 
@@ -7977,7 +7980,7 @@ void GLGizmoTextureDisplacement::on_render_input_window(float x, float y, float 
                             cached_palette(); // brings m_palette_filaments up to date
                             // Every mix can become a filament slot, and there are only so many beside the
                             // physical filaments.
-                            const int max_mixes = std::max(1, int(EnforcerBlockerType::ExtruderMax) - int(m_palette_filaments.size()));
+                            const int max_mixes = std::max(1, int(MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER) - int(m_palette_filaments.size()));
                             if (int_row("##color_mix_count", _L("Mixed colors"), &opts.color_mix_count, 1, max_mixes, "%d", card_pad,
                                         _L("The most mixed filaments a bake may add. They are picked from the "
                                            "texture's colors, and only the ones the bake actually uses are created."),

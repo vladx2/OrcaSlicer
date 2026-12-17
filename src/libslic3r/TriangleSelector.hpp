@@ -21,16 +21,17 @@
 
 namespace Slic3r {
 
-enum class EnforcerBlockerType : int8_t {
+enum class EnforcerBlockerType : uint16_t {
     // Maximum is 3. The value is serialized in TriangleSelector into 2 bits.
     NONE      = 0,
     ENFORCER  = 1,
     BLOCKER   = 2,
     // For the fuzzy skin, we use just two values (NONE and FUZZY_SKIN).
     FUZZY_SKIN = ENFORCER,
-    // States 3..17 are serialized into 6 bits using a 2 bit prefix code; states 18 and above use
-    // one additional nibble (see TriangleSelector::serialize). ExtruderMax matches the last entry
-    // of CONST_FILAMENTS in Model.cpp, which encodes the same range for colored mesh imports.
+    // A multi-material paint state is the 1-based filament slot, mixed-color slots included. States
+    // 3..17 are serialized into 6 bits using a 2 bit prefix code, states 18..32 add one nibble and
+    // states above 32 a variable-length tail (see TriangleSelector::append_leaf_state()). Only the
+    // states up to Extruder32 are named; ExtruderMax is the largest state a project may paint.
     Extruder1 = ENFORCER,
     Extruder2 = BLOCKER,
     Extruder3,
@@ -63,7 +64,7 @@ enum class EnforcerBlockerType : int8_t {
     Extruder30,
     Extruder31,
     Extruder32,
-    ExtruderMax = Extruder32
+    ExtruderMax = 512
 };
 
 // Type alias for the state mapping array to improve code readability
@@ -339,6 +340,10 @@ public:
         // Returns false and leaves used states untouched if a tree is truncated or malformed.
         bool update_used_states(size_t bitstream_start_idx);
 
+        // Read the state of a leaf whose two state bits are 0b11 (state 3 and above) from the tail at bit
+        // index ibit, and advance ibit past it. See TriangleSelector::read_leaf_state_tail().
+        bool read_leaf_state_tail(int &ibit, int &state) const;
+
         // Read the 4-bit code at bit index ibit (LSB first) and advance ibit past it.
         // Returns false without advancing when fewer than 4 bits remain.
         bool read_nibble(int &ibit, int &nibble) const {
@@ -354,6 +359,20 @@ public:
         friend class cereal::access;
         template<class Archive> void serialize(Archive &ar) { ar(triangles_to_split, bitstream, used_states); }
     };
+
+    // Leaf state encoding shared by serialize(), the readers and the 3MF color import. A leaf's two state
+    // bits hold states 0..2; 0b11 is followed by a tail of nibbles (LSB first):
+    //   3..17:  one nibble of (state - 3), 0..14
+    //   18..32: 0b1111, then one nibble of (state - 18), 0..14
+    //   33+:    0b1111, 0b1111, then (state - 33) in nibbles of 3 value bits (LSB first) and a high
+    //           continuation bit.
+    // Streams written for 32 states or fewer are unchanged by the third form, which only follows the
+    // second 0b1111 that no earlier writer emitted.
+    // Appends a leaf's two state bits and its tail. The two split bits must already be in the stream.
+    static void append_leaf_state(std::vector<bool> &bitstream, int state);
+    // Reads the tail that follows a leaf's 0b11 state bits from bit index ibit, and advances ibit past it.
+    // Returns false when the stream ends inside the tail or the state does not fit EnforcerBlockerType.
+    static bool read_leaf_state_tail(const std::vector<bool> &bitstream, size_t &ibit, int &state);
 
     std::pair<std::vector<Vec3i32>, std::vector<Vec3i32>> precompute_all_neighbors() const;
     void precompute_all_neighbors_recursive(int facet_idx, const Vec3i32 &neighbors, const Vec3i32 &neighbors_propagated, std::vector<Vec3i32> &neighbors_out, std::vector<Vec3i32> &neighbors_normal_out) const;

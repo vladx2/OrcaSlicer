@@ -25,8 +25,8 @@
 
 using namespace Slic3r;
 
-// A sphere gives well over ExtruderMax original facets, so every extruder state can be assigned
-// to a facet of its own without any splitting getting in the way.
+// A sphere with enough original facets to give single states a facet of their own without any
+// splitting getting in the way.
 static TriangleMesh test_mesh() { return make_sphere(5., 2 * PI / 24); }
 
 // Read the nibble_idx-th 4-bit group of a serialized bitstream, least significant bit first.
@@ -40,7 +40,8 @@ static int nibble_at(const std::vector<bool> &bitstream, size_t nibble_idx)
 
 TEST_CASE("Every extruder state survives a serialize/deserialize round trip", "[TriangleSelector]")
 {
-    const TriangleMesh mesh      = test_mesh();
+    // Fine enough for every state up to ExtruderMax to take a facet of its own.
+    const TriangleMesh mesh      = make_sphere(5., 2 * PI / 64);
     const int          max_state = int(EnforcerBlockerType::ExtruderMax);
     REQUIRE(int(mesh.its.indices.size()) >= max_state);
 
@@ -58,18 +59,41 @@ TEST_CASE("Every extruder state survives a serialize/deserialize round trip", "[
     }
 }
 
+TEST_CASE("Facets per state cover the states up to the highest one painted", "[TriangleSelector]")
+{
+    const TriangleMesh mesh = test_mesh();
+    TriangleSelector   selector(mesh);
+    selector.set_facet(0, EnforcerBlockerType::Extruder3);
+    selector.set_facet(1, EnforcerBlockerType(300));
+    selector.set_facet(2, EnforcerBlockerType(300));
+
+    std::vector<indexed_triangle_set> facets_per_type;
+    selector.get_facets(facets_per_type);
+
+    REQUIRE(facets_per_type.size() == 301);
+    REQUIRE(facets_per_type[3].indices.size() == 1);
+    REQUIRE(facets_per_type[300].indices.size() == 2);
+    REQUIRE(facets_per_type[0].indices.size() == mesh.its.indices.size() - 3);
+    REQUIRE(facets_per_type[17].indices.empty());
+    // Each state's vertices are its own: two facets sharing at most an edge use 4 to 6 of them.
+    REQUIRE(facets_per_type[300].vertices.size() >= 4);
+    REQUIRE(facets_per_type[300].vertices.size() <= 6);
+}
+
 TEST_CASE("Serialized data reports the extruder states it uses", "[TriangleSelector]")
 {
     const TriangleMesh mesh = test_mesh();
     TriangleSelector   selector(mesh);
     selector.set_facet(0, EnforcerBlockerType::Extruder16);
     selector.set_facet(1, EnforcerBlockerType::Extruder32);
+    selector.set_facet(2, EnforcerBlockerType::ExtruderMax);
 
     const TriangleSelector::TriangleSplittingData data = selector.serialize();
 
     REQUIRE(data.used_states.size() == size_t(EnforcerBlockerType::ExtruderMax) + 1);
     REQUIRE(data.used_states[size_t(EnforcerBlockerType::Extruder16)]);
     REQUIRE(data.used_states[size_t(EnforcerBlockerType::Extruder32)]);
+    REQUIRE(data.used_states[size_t(EnforcerBlockerType::ExtruderMax)]);
     REQUIRE_FALSE(data.used_states[size_t(EnforcerBlockerType::Extruder17)]);
 
     SECTION("used_states recomputed from the bitstream agrees") {
@@ -81,6 +105,7 @@ TEST_CASE("Serialized data reports the extruder states it uses", "[TriangleSelec
 
     SECTION("has_facets on the raw data agrees") {
         REQUIRE(TriangleSelector::has_facets(data, EnforcerBlockerType::Extruder32));
+        REQUIRE(TriangleSelector::has_facets(data, EnforcerBlockerType::ExtruderMax));
         REQUIRE_FALSE(TriangleSelector::has_facets(data, EnforcerBlockerType::Extruder17));
     }
 }
@@ -118,13 +143,60 @@ TEST_CASE("Extruder states above 17 are encoded in a second nibble", "[TriangleS
     REQUIRE(nibble_at(bitstream, 2) == state - 18);
 }
 
-// Model.cpp writes these hex strings into the 3MF for colored mesh imports; the selector must
-// decode exactly the states CONST_FILAMENTS assigns to them.
-TEST_CASE("Extruder states match the CONST_FILAMENTS hex encoding", "[TriangleSelector]")
+// States above 32 follow a second 0b1111, which no writer emitted before, with (state-33) in nibbles
+// of three value bits and a continuation bit. Streams of 32 states or fewer are unchanged by it.
+TEST_CASE("Extruder states above 32 are encoded in a variable-length tail", "[TriangleSelector]")
+{
+    struct Case { int state; std::vector<int> tail; };
+    const auto c = GENERATE(values<Case>({
+        {33, {0}},
+        {40, {7}},
+        {41, {0b1000, 1}},
+        {int(EnforcerBlockerType::ExtruderMax), {0b1000 | 7, 0b1000 | 3, 7}}, // 479 = 7 + 3*8 + 7*64
+    }));
+
+    TriangleSelector selector(test_mesh());
+    selector.set_facet(0, EnforcerBlockerType(c.state));
+    const std::vector<bool> bitstream = selector.serialize().bitstream;
+
+    INFO("Extruder " << c.state);
+    REQUIRE(bitstream.size() == 4 * (3 + c.tail.size()));
+    REQUIRE(nibble_at(bitstream, 0) == 0b1100);
+    REQUIRE(nibble_at(bitstream, 1) == 0b1111);
+    REQUIRE(nibble_at(bitstream, 2) == 0b1111);
+    for (size_t i = 0; i < c.tail.size(); ++i)
+        REQUIRE(nibble_at(bitstream, 3 + i) == c.tail[i]);
+}
+
+TEST_CASE("The leaf state encoding round-trips every state", "[TriangleSelector]")
+{
+    for (int state = 0; state <= int(EnforcerBlockerType::ExtruderMax); ++state) {
+        std::vector<bool> bits = {false, false};
+        TriangleSelector::append_leaf_state(bits, state);
+        INFO("State " << state);
+        REQUIRE(bits.size() % 4 == 0);
+        const int prefix = int(bits[2]) | (int(bits[3]) << 1);
+        if (state < 3) {
+            REQUIRE(bits.size() == 4);
+            REQUIRE(prefix == state);
+            continue;
+        }
+        REQUIRE(prefix == 0b11);
+        size_t ibit    = 4;
+        int    decoded = -1;
+        REQUIRE(TriangleSelector::read_leaf_state_tail(bits, ibit, decoded));
+        REQUIRE(decoded == state);
+        REQUIRE(ibit == bits.size());
+    }
+}
+
+// Model.cpp's colored mesh import writes these hex strings into the 3MF; the selector must decode
+// exactly the states the encoder assigns to them.
+TEST_CASE("Extruder states match their hex encoding", "[TriangleSelector]")
 {
     struct Case { const char *hex; int state; };
     const auto c = GENERATE(values<Case>({
-        {"8", 2}, {"0C", 3}, {"DC", 16}, {"EC", 17}, {"0FC", 18}, {"EFC", 32},
+        {"8", 2}, {"0C", 3}, {"DC", 16}, {"EC", 17}, {"0FC", 18}, {"EFC", 32}, {"0FFC", 33}, {"7BFFFC", 512},
     }));
 
     // get_triangle_as_string emits the nibbles most significant first, so read the hex backwards.
@@ -189,6 +261,9 @@ TEST_CASE("A truncated or malformed paint stream drops only the damaged triangle
         {"three-side split missing two children", {0b0011, 0b1000, 0b1000}},
         {"leaf missing its state nibble",         {0b1100}},
         {"leaf missing its second state nibble",  {0b1100, 0b1111}},
+        {"leaf missing its variable-length tail", {0b1100, 0b1111, 0b1111}},
+        {"tail ending on a continuation nibble",  {0b1100, 0b1111, 0b1111, 0b1000}},
+        {"tail longer than any state",            {0b1100, 0b1111, 0b1111, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0x1}},
         {"splits nested past the end",            {0b0011, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
                                                     0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF}},
         {"one-side split of the nonexistent side 3", {0b1101, 0b1000, 0b1000}},
@@ -242,7 +317,8 @@ static double painted_area(const TriangleMesh &mesh, const TriangleSelector::Tri
 }
 
 // Brush strokes cycling through every paint state over the sphere, deep enough to subdivide the facets.
-// States 18 and up are serialized with an extra nibble, so they need covering too.
+// States 18 and up are serialized with an extra nibble and states 33 and up with a variable-length tail, so
+// they need covering too: an odd stride cycles through states from every encoding.
 static TriangleSelector::TriangleSplittingData brush_paint(const TriangleMesh &mesh, int strokes)
 {
     TriangleSelector selector(mesh);
@@ -252,7 +328,7 @@ static TriangleSelector::TriangleSplittingData brush_paint(const TriangleMesh &m
         const Vec3f center = (mesh.its.vertices[f(0)] + mesh.its.vertices[f(1)] + mesh.its.vertices[f(2)]) / 3.f;
         auto cursor = std::make_unique<TriangleSelector::Sphere>(center, 2.f * center, 1.f, Transform3d::Identity(),
                                                                  TriangleSelector::ClippingPlane());
-        selector.select_patch(facet, std::move(cursor), EnforcerBlockerType(1 + i % int(EnforcerBlockerType::ExtruderMax)), Transform3d::Identity(), true);
+        selector.select_patch(facet, std::move(cursor), EnforcerBlockerType(1 + (i * 37) % int(EnforcerBlockerType::ExtruderMax)), Transform3d::Identity(), true);
     }
     return selector.serialize();
 }
@@ -288,6 +364,8 @@ TEST_CASE("Remapping paint onto a mesh with rotated triangle vertices keeps the 
 
     const auto remapped = TriangleSelector::remap_painting(mesh.its, paint, rotated.its, Transform3d::Identity(), {});
     for (int state = 1; state <= int(EnforcerBlockerType::ExtruderMax); ++state) {
+        if (!paint.used_states[size_t(state)])
+            continue;
         const auto [expected_area, expected_centroid] = painted_area_and_centroid(mesh, paint, EnforcerBlockerType(state));
         const auto [area, centroid]                   = painted_area_and_centroid(rotated, remapped, EnforcerBlockerType(state));
         REQUIRE(expected_area > 0.);

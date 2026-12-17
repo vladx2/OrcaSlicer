@@ -70,9 +70,16 @@ static constexpr double LARGE_BED_THRESHOLD = 2147;
 static constexpr size_t MAXIMUM_EXTRUDER_NUMBER = 64;
 
 // Orca: how many filament slots syncing an AMS setup may create. This was derived from
-// EnforcerBlockerType::ExtruderMax, but that cap now covers 32 paintable filaments, so the AMS
+// EnforcerBlockerType::ExtruderMax, but that cap now covers every paintable filament slot, so the AMS
 // limit is pinned here to keep sync behaving as it does for projects without mixed-color filaments.
 static constexpr size_t MAXIMUM_AMS_SYNC_FILAMENT_NUMBER = 16;
+
+// Orca: how many colors an automatic color import (colored OBJ/3MF clustering, texture import, texture
+// displacement palettes) may turn into filaments. Pinned at the 32 slots these imports had when
+// EnforcerBlockerType::ExtruderMax was 32: their cluster ids are 8-bit, and the texture displacement
+// preview shader holds 64 palette entries for those filaments and their mixes. A project can hold
+// more slots than this; the imports just do not create them.
+static constexpr size_t MAXIMUM_COLOR_IMPORT_FILAMENT_NUMBER = 32;
 
 // Orca: maximum line width is 5 times the nozzle diameter
 static constexpr float MAX_LINE_WIDTH_MULTIPLIER = 5;

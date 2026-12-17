@@ -1899,9 +1899,9 @@ std::vector<TextureIsland> compute_connected_net(const PatchUnwrap &unwrap)
     return islands;
 }
 
-std::vector<uint8_t> transfer_facet_paint(const indexed_triangle_set                    &src_mesh,
-                                         const TriangleSelector::TriangleSplittingData &src_paint,
-                                         const indexed_triangle_set                    &dst_mesh)
+std::vector<uint16_t> transfer_facet_paint(const indexed_triangle_set                    &src_mesh,
+                                          const TriangleSelector::TriangleSplittingData &src_paint,
+                                          const indexed_triangle_set                    &dst_mesh)
 {
     if (src_mesh.indices.empty() || dst_mesh.indices.empty() || src_paint.bitstream.empty())
         return {};
@@ -1916,7 +1916,7 @@ std::vector<uint8_t> transfer_facet_paint(const indexed_triangle_set            
     std::vector<indexed_triangle_set> per_state;
     selector.get_facets(per_state);
     indexed_triangle_set soup;
-    std::vector<uint8_t> label;
+    std::vector<uint16_t> label;
     for (size_t st = 0; st < per_state.size(); ++st) {
         const indexed_triangle_set &part = per_state[st];
         if (part.indices.empty())
@@ -1925,7 +1925,7 @@ std::vector<uint8_t> transfer_facet_paint(const indexed_triangle_set            
         soup.vertices.insert(soup.vertices.end(), part.vertices.begin(), part.vertices.end());
         for (const stl_triangle_vertex_indices &t : part.indices) {
             soup.indices.emplace_back(t[0] + base, t[1] + base, t[2] + base);
-            label.push_back(uint8_t(st));
+            label.push_back(uint16_t(st));
         }
     }
     if (soup.indices.empty())
@@ -1934,7 +1934,7 @@ std::vector<uint8_t> transfer_facet_paint(const indexed_triangle_set            
     const AABBTreeIndirect::Tree3f tree =
         AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(soup.vertices, soup.indices);
 
-    std::vector<uint8_t> out(dst_mesh.indices.size(), 0);
+    std::vector<uint16_t> out(dst_mesh.indices.size(), 0);
     tbb::parallel_for(tbb::blocked_range<size_t>(0, dst_mesh.indices.size()),
                       [&](const tbb::blocked_range<size_t> &range) {
         for (size_t j = range.begin(); j < range.end(); ++j) {

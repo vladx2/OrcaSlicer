@@ -102,10 +102,6 @@
 #define _L(s) Slic3r::I18N::translate(s)
 
 namespace Slic3r {
-const std::vector<std::string> CONST_FILAMENTS = {
-    "",   "4",  "8",  "0C", "1C",  "2C",  "3C",  "4C",  "5C",  "6C",  "7C",  "8C",  "9C",  "AC",  "BC",  "CC","DC",//16
-         "EC", "0FC", "1FC", "2FC", "3FC", "4FC", "5FC", "6FC", "7FC", "8FC", "9FC", "AFC", "BFC", "CFC", "DFC", "EFC",//32
-}; //      1                         5                                 10                                 15    16
     // BBS initialization of static variables
     std::map<size_t, ExtruderParams> Model::extruderParamsMap = { {0,{"",0,0}}};
     GlobalSpeedMap Model::printSpeedMap{};
@@ -3602,12 +3598,20 @@ void Model::setExtruderParams(const DynamicPrintConfig& config, int extruders_co
     }
 }
 
+// The paint string of an unsplit triangle painted with filament `id`, as get_triangle_as_string() writes
+// it: "" for no paint, "4" for filament 1, "0C" for filament 3, "0FC" for filament 18.
 static void get_real_filament_id(const unsigned char &id, std::string &result) {
-    if (id < CONST_FILAMENTS.size()) {
-        result = CONST_FILAMENTS[id];
-    } else {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "check error:CONST_FILAMENTS out of array ";
-        result = "";//error
+    result.clear();
+    if (id == 0)
+        return;
+    std::vector<bool> bits = { false, false }; // not split
+    TriangleSelector::append_leaf_state(bits, id);
+    // Most significant nibble first, as get_triangle_as_string() emits them.
+    for (size_t nibble = 0; nibble < bits.size() / 4; ++nibble) {
+        int value = 0;
+        for (int bit = 0; bit < 4; ++bit)
+            value |= int(bits[nibble * 4 + bit]) << bit;
+        result.insert(result.begin(), char(value < 10 ? '0' + value : 'A' + value - 10));
     }
 };
 
