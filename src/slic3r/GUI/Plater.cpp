@@ -124,6 +124,9 @@
 #include <wx/anybutton.h>
 #include <wx/dcclient.h>
 #include <wx/dcbuffer.h>
+#include <wx/dcmemory.h>
+#include <wx/region.h>
+#include <wx/cursor.h>
 #include <wx/dcgraph.h>
 #include <wx/chartype.h>
 #include <wx/busycursor.h>
@@ -889,6 +892,296 @@ struct ExtruderGroup : StaticBox
     }
 };
 
+// Draws every mixed filament row in one window. A window per row costs a native widget each
+// (four per row), and destroying and rebuilding hundreds of rows made every change to a long
+// mixed list take more than a second. Rows sit in two columns, laid out as the physical list's.
+class MixedFilamentGrid : public wxWindow
+{
+public:
+    struct Row
+    {
+        unsigned int              number{0};     // 1-based filament slot
+        wxColour                  colour;        // the mix's blended colour
+        std::vector<wxColour>     ramp;          // bottom to top fade, only for a two component gradient
+        bool                      broken{false};
+        bool                      gradient{false};
+        std::vector<unsigned int> ids;           // components in drawing order
+        std::vector<int>          ratios;
+        std::vector<wxColour>     colours;
+        std::vector<bool>         valid;
+        wxString                  tooltip;
+    };
+
+    // Both callbacks take the row's index in the mixed list and its 0-based filament slot.
+    using Callback = std::function<void(size_t, size_t)>;
+
+    MixedFilamentGrid(wxWindow* parent, Callback on_edit, Callback on_menu)
+        : wxWindow(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, 0, "mixed_filament_list") // the name lets automation find it
+        , m_on_edit(std::move(on_edit)), m_on_menu(std::move(on_menu))
+    {
+        SetBackgroundStyle(wxBG_STYLE_PAINT);
+        Bind(wxEVT_PAINT, &MixedFilamentGrid::on_paint, this);
+        Bind(wxEVT_SIZE, [this](wxSizeEvent& e) { Refresh(); e.Skip(); });
+        Bind(wxEVT_MOTION, [this](wxMouseEvent& e) { set_hover(hit(e.GetPosition())); });
+        Bind(wxEVT_LEAVE_WINDOW, [this](wxMouseEvent&) { set_hover({}); });
+        Bind(wxEVT_LEFT_UP, [this](wxMouseEvent& e) {
+            const Hit h = hit(e.GetPosition());
+            if (h.part == Part::None)
+                return;
+            const size_t slot = m_rows[h.row].number - 1;
+            if (h.part == Part::Menu)
+                m_on_menu(h.row, slot);
+            else
+                m_on_edit(h.row, slot);
+        });
+    }
+
+    void set_rows(std::vector<Row> rows)
+    {
+        m_rows = std::move(rows);
+        m_hover = {};
+        SetCursor(wxNullCursor);
+        UnsetToolTip();
+        SetMinSize({-1, int((m_rows.size() + 1) / 2) * row_height()});
+        Refresh();
+    }
+
+private:
+    enum class Part { None, Swatch, Content, Menu };
+    struct Hit
+    {
+        size_t row{0};
+        Part   part{Part::None};
+        bool   operator==(const Hit& o) const { return row == o.row && part == o.part; }
+    };
+    struct Rects { wxRect swatch, content, menu; };
+
+    // The content box is 30 high, with 2 on every side.
+    int row_height() const { return FromDIP(34); }
+
+    Rects rects(size_t i) const
+    {
+        const int margin  = FromDIP(SidebarProps::ContentMargin());
+        const int spacing = FromDIP(SidebarProps::ElementSpacing());
+        const int swatch  = FromDIP(20);
+        const int icon    = FromDIP(16);
+        const int width   = GetClientSize().GetWidth();
+        const int col_w   = width / 2;
+        const int x0      = (i % 2 == 0) ? 0 : col_w;
+        const int x1      = (i % 2 == 0) ? col_w : width;
+        const int y0      = int(i / 2) * row_height();
+        const int mid     = y0 + row_height() / 2;
+
+        Rects r;
+        // Only the left column starts with a margin, so the gap between the columns equals the margins.
+        const int left = x0 + (i % 2 == 0 ? margin : 0);
+        r.swatch       = wxRect(left, mid - swatch / 2, swatch, swatch);
+        r.menu         = wxRect(x1 - margin - icon, mid - icon / 2, icon, icon);
+        const int cx   = r.swatch.GetRight() + 1 + spacing;
+        r.content      = wxRect(cx, y0 + FromDIP(2), std::max(0, r.menu.x - spacing - cx), row_height() - FromDIP(4));
+        return r;
+    }
+
+    Hit hit(const wxPoint& pt) const
+    {
+        if (pt.y < 0 || pt.x < 0)
+            return {};
+        const int    col = pt.x < GetClientSize().GetWidth() / 2 ? 0 : 1;
+        const size_t i   = size_t(pt.y / row_height()) * 2 + col;
+        if (i >= m_rows.size())
+            return {};
+        const Rects r = rects(i);
+        if (r.swatch.Contains(pt))  return {i, Part::Swatch};
+        if (r.content.Contains(pt)) return {i, Part::Content};
+        if (r.menu.Contains(pt))    return {i, Part::Menu};
+        return {};
+    }
+
+    void set_hover(const Hit& h)
+    {
+        if (h == m_hover)
+            return;
+        m_hover = h;
+        SetCursor(h.part == Part::Content ? wxCursor(wxCURSOR_HAND) : wxNullCursor);
+        if (h.part == Part::Content)
+            SetToolTip(m_rows[h.row].tooltip);
+        else if (h.part == Part::Menu)
+            SetToolTip(m_rows[h.row].broken ? _L("Mixed filament has broken component references") : _L("Edit / Delete / Merge"));
+        else
+            UnsetToolTip();
+    }
+
+    void on_paint(wxPaintEvent&)
+    {
+        const wxRect area = GetUpdateRegion().GetBox();
+#if wxALWAYS_NATIVE_DOUBLE_BUFFER
+        wxPaintDC dc(this);
+        render(dc, area);
+#else
+        // Buffer only the damaged area: the window is as tall as the whole list.
+        wxPaintDC pdc(this);
+        if (area.IsEmpty())
+            return;
+        wxBitmap   buffer(area.GetSize());
+        wxMemoryDC dc(buffer);
+        dc.SetDeviceOrigin(-area.x, -area.y);
+        render(dc, area);
+        pdc.Blit(area.GetPosition(), area.GetSize(), &dc, area.GetPosition());
+#endif
+    }
+
+    template<class DC> void render(DC& dc, const wxRect& area)
+    {
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(StaticBox::GetParentBackgroundColor(GetParent())));
+        dc.DrawRectangle(area);
+
+        const bool     is_dark  = wxGetApp().dark_mode();
+        const wxBitmap menu_bmp = create_scaled_bitmap("menu_filament", this, 16);
+        const wxBitmap err_bmp  = create_scaled_bitmap("error", this, 16);
+        const size_t   first    = size_t(std::max(0, area.GetTop()) / row_height()) * 2;
+        const size_t   last     = std::min(m_rows.size(), (size_t(std::max(0, area.GetBottom()) / row_height()) + 1) * 2);
+        for (size_t i = first; i < last; ++i) {
+            const Row&  row = m_rows[i];
+            const Rects r   = rects(i);
+            draw_swatch(dc, r.swatch, row, is_dark);
+            draw_content(dc, r.content, row, is_dark);
+            const wxBitmap& bmp = row.broken ? err_bmp : menu_bmp;
+            const wxSize    bsz = bmp.GetLogicalSize();
+            dc.DrawBitmap(bmp, r.menu.x + (r.menu.width - bsz.x) / 2, r.menu.y + (r.menu.height - bsz.y) / 2, true);
+        }
+    }
+
+    static void draw_number(wxDC& dc, const wxRect& rect, unsigned int num, const wxColour& under)
+    {
+        const wxString txt = wxString::Format("%u", num);
+        dc.SetFont(::Label::Body_14);
+        const wxSize txt_sz = dc.GetTextExtent(txt);
+        dc.SetTextForeground(under.GetLuminance() > 0.5 ? wxColour(50, 58, 61) : *wxWHITE);
+        dc.DrawText(txt, rect.x + (rect.width - txt_sz.GetWidth()) / 2, rect.y + (rect.height - txt_sz.GetHeight()) / 2);
+    }
+
+    // A filled square with its number, outlined where it would vanish into the background.
+    static void draw_colour_square(wxDC& dc, const wxRect& rect, const wxColour& col, unsigned int num, bool is_dark)
+    {
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(col));
+        dc.DrawRectangle(rect);
+        const bool light_on_light = !is_dark && col.Red() > 224 && col.Green() > 224 && col.Blue() > 224;
+        const bool dark_on_dark   = is_dark && col.Red() < 45 && col.Green() < 45 && col.Blue() < 45;
+        if (light_on_light || dark_on_dark) {
+            dc.SetPen(wxPen(light_on_light ? wxColour(130, 130, 128) : wxColour(207, 207, 207), 1));
+            dc.SetBrush(*wxTRANSPARENT_BRUSH);
+            dc.DrawRectangle(rect);
+        }
+        draw_number(dc, rect, num, col);
+    }
+
+    static void draw_swatch(wxDC& dc, const wxRect& rect, const Row& row, bool is_dark)
+    {
+        if (row.ramp.empty()) {
+            draw_colour_square(dc, rect, row.colour, row.number, is_dark);
+            return;
+        }
+        // The swatch fades bottom to top over the model's height, as the editor's Effect Preview does.
+        fill_gradient_ramp_rect(dc, rect, row.ramp);
+        // The number sits at the swatch's middle, so take its contrast from the colour printed at mid height.
+        draw_number(dc, rect, row.number, row.ramp[row.ramp.size() / 2]);
+    }
+
+    template<class DC> void draw_content(DC& dc, const wxRect& rect, const Row& row, bool is_dark)
+    {
+        if (rect.width < 2 || rect.height < 2)
+            return;
+        const wxColour mc_bg     = StateColor::darkModeColorFor(*wxWHITE);
+        const wxColour mc_border = StateColor::darkModeColorFor(wxColour("#DBDBDB")); // same color with filament combo box border
+        const wxColour mc_text   = StateColor::darkModeColorFor(wxColour("#262E30"));
+        const wxColour mc_dim    = StateColor::darkModeColorFor(wxColour("#ACACAC"));
+        {
+            wxGCDC gdc(dc);
+            wxDC*  border_dc    = gdc.IsOk() ? static_cast<wxDC*>(&gdc) : &dc;
+            const int border_width = 1;
+            border_dc->SetBrush(wxBrush(mc_bg));
+            border_dc->SetPen(wxPen(mc_border, border_width));
+            border_dc->DrawRoundedRectangle(rect.x, rect.y, rect.width, rect.height, FromDIP(StaticBox::InputCornerRadius) - border_width);
+        }
+
+        const int pad        = FromDIP(4);
+        const int swatch_sz  = FromDIP(20);
+        const int sep_margin = FromDIP(3);
+        const int pct_left   = FromDIP(2);
+        const int gap        = FromDIP(2);
+        const int pct_gap    = FromDIP(4);
+
+        dc.SetFont(::Label::Body_13);
+        int            x          = rect.x + pad;
+        const int      y_swatch   = rect.y + (rect.height - swatch_sz) / 2;
+        const int      text_h     = dc.GetTextExtent(wxT("A")).GetHeight();
+        const int      y_text     = y_swatch + (swatch_sz - text_h) / 2;
+        const int      avail      = rect.x + rect.width - pad;
+        const wxString ellipsis   = wxT("...");
+        const int      ellipsis_w = dc.GetTextExtent(ellipsis).GetWidth();
+        auto fits = [&](int needed) { return (x + needed) <= (avail - ellipsis_w); };
+        auto draw_ellipsis = [&]() {
+            dc.SetTextForeground(mc_text);
+            dc.DrawText(ellipsis, x, y_text);
+        };
+
+        for (size_t ci = 0; ci < row.ids.size(); ++ci) {
+            // Separator: "+" or arrow
+            if (ci > 0) {
+                const wxString sep   = row.gradient ? wxT("→") : wxT("+");
+                const int      sep_w = dc.GetTextExtent(sep).GetWidth() + sep_margin * 2;
+                if (!fits(sep_w + swatch_sz)) {
+                    draw_ellipsis();
+                    break;
+                }
+                dc.SetTextForeground(mc_text);
+                dc.DrawText(sep, x + sep_margin, y_text);
+                x += sep_w;
+            }
+
+            if (!fits(swatch_sz)) {
+                draw_ellipsis();
+                break;
+            }
+            const wxRect sw(x, y_swatch, swatch_sz, swatch_sz);
+            if (row.valid[ci]) {
+                draw_colour_square(dc, sw, row.colours[ci], row.ids[ci], is_dark);
+                dc.SetFont(::Label::Body_13);
+            } else {
+                dc.SetBrush(wxBrush(mc_bg));
+                dc.SetPen(wxPen(mc_dim, 1));
+                dc.DrawRectangle(sw);
+                const wxString dash    = wxT("—");
+                const wxSize   dash_sz = dc.GetTextExtent(dash);
+                dc.SetTextForeground(mc_dim);
+                dc.DrawText(dash, x + (swatch_sz - dash_sz.GetWidth()) / 2, y_swatch + (swatch_sz - dash_sz.GetHeight()) / 2);
+            }
+            x += swatch_sz + gap;
+
+            // Ratio text (skip for gradient)
+            if (!row.gradient) {
+                const int      r     = ci < row.ratios.size() ? row.ratios[ci] : 0;
+                const wxString pct   = wxString::Format("%d%%", r);
+                const int      pct_w = dc.GetTextExtent(pct).GetWidth();
+                if (!fits(pct_w)) {
+                    draw_ellipsis();
+                    break;
+                }
+                dc.SetTextForeground(mc_text);
+                dc.DrawText(pct, x + pct_left, y_text);
+                x += pct_w + pct_gap;
+            }
+        }
+    }
+
+    std::vector<Row> m_rows;
+    Hit              m_hover;
+    Callback         m_on_edit;
+    Callback         m_on_menu;
+};
+
 struct Sidebar::priv
 {
     Plater *plater;
@@ -973,7 +1266,7 @@ struct Sidebar::priv
     ScalableButton*   m_btn_mixed_del_all{nullptr};
     wxScrolledWindow* m_mixed_scroll_area{nullptr};       // independent scrollbar for mixed rows
     wxPanel*          m_panel_mixed_content{nullptr};
-    wxBoxSizer*       m_sizer_mixed_filaments{nullptr};   // two-column, mirrors sizer_filaments
+    MixedFilamentGrid* m_mixed_grid{nullptr};           // two columns, mirrors sizer_filaments
     wxPanel*          m_panel_mixed_warning{nullptr};     // red bar for broken/mismatched mixes
     wxStaticText*     m_text_mixed_warning{nullptr};
     bool              m_mixed_filament_broken{false};
@@ -3549,13 +3842,13 @@ Sidebar::Sidebar(Plater *parent)
         p->m_panel_mixed_content = new wxPanel(p->m_mixed_scroll_area, wxID_ANY);
         p->m_panel_mixed_content->SetBackgroundColour(StateColor::darkModeColorFor(*wxWHITE));
 
-        // Two columns, same idiom as sizer_filaments.
-        p->m_sizer_mixed_filaments = new wxBoxSizer(wxHORIZONTAL);
-        p->m_sizer_mixed_filaments->Add(new wxBoxSizer(wxVERTICAL), 1, wxEXPAND);
-        p->m_sizer_mixed_filaments->Add(new wxBoxSizer(wxVERTICAL), 1, wxEXPAND);
+        p->m_mixed_grid = new MixedFilamentGrid(
+            p->m_panel_mixed_content,
+            [this](size_t index, size_t) { edit_mixed_filament(index); }, // ORCA also open edit color dialog with clicking swatch
+            [this](size_t index, size_t cfg_idx) { show_mixed_filament_menu(index, cfg_idx); });
 
         auto* sizer_mixed2 = new wxBoxSizer(wxVERTICAL);
-        sizer_mixed2->Add(p->m_sizer_mixed_filaments, 0, wxEXPAND, 0);
+        sizer_mixed2->Add(p->m_mixed_grid, 0, wxEXPAND, 0);
         p->m_panel_mixed_content->SetSizer(sizer_mixed2);
         mix_scroll_sizer->Add(p->m_panel_mixed_content, 0, wxEXPAND);
         p->m_mixed_scroll_area->SetSizer(mix_scroll_sizer);
@@ -4365,6 +4658,58 @@ static std::string blend_mixed_color(const std::vector<unsigned int> &comp_ids,
     return Slic3r::blend_color_multi(hex_colors, ratios);
 }
 
+void Sidebar::show_mixed_filament_menu(size_t idx, size_t cfg_idx)
+{
+    wxMenu menu;
+
+    auto* edit_item = menu.Append(wxID_ANY, _L("Edit"));
+    menu.Bind(wxEVT_MENU, [this, idx](wxCommandEvent&) {
+        edit_mixed_filament(idx);
+    }, edit_item->GetId());
+
+    wxMenu* sub_menu = new wxMenu();
+    std::vector<wxBitmap*> icons = get_extruder_color_icons(true);
+    int filaments_cnt = icons.size();
+    for (int j = 0; j < filaments_cnt; ++j) {
+        if ((size_t)j == cfg_idx)
+            continue;
+
+        wxString item_name;
+        bool is_target_mixed = wxGetApp().preset_bundle->is_mixed_filament(j);
+        if (is_target_mixed) {
+            item_name = wxString::Format(_L("Filament %d"), j + 1);
+        } else {
+            auto preset = wxGetApp().preset_bundle->filaments.find_preset(
+                wxGetApp().preset_bundle->filament_presets[j]);
+            item_name = preset ? from_u8(preset->label(false))
+                               : wxString::Format(_L("Filament %d"), j + 1);
+        }
+
+        auto* mi = new wxMenuItem(sub_menu, wxID_ANY, item_name);
+#ifndef __linux__
+        mi->SetBitmap(*icons[j]);
+#endif
+        sub_menu->Append(mi);
+        sub_menu->Bind(wxEVT_MENU, [this, cfg_idx, j](wxCommandEvent&) {
+            change_filament(cfg_idx, j);
+        }, mi->GetId());
+    }
+    if (filaments_cnt > 1)
+        menu.AppendSubMenu(sub_menu, _L("Merge with"));
+    else
+        delete sub_menu;
+
+    menu.AppendSeparator(); // ORCA use seperator for reducing accidental clicks to delete
+
+    // ORCA use delete item on end of menu to prevent accidental clicks. clicking to submenus(merge) already not allowed by OS
+    auto* del_item = menu.Append(wxID_ANY, _L("Delete"));
+    menu.Bind(wxEVT_MENU, [this, idx](wxCommandEvent&) {
+        delete_mixed_filament_at(idx);
+    }, del_item->GetId());
+
+    popup_menu(*this, menu);
+}
+
 void Sidebar::update_mixed_filament_list()
 {
     auto* plater = dynamic_cast<Plater*>(GetParent());
@@ -4375,10 +4720,7 @@ void Sidebar::update_mixed_filament_list()
     if (IsShownOnScreen())
         noUpdates.Lock(this);
 
-    const wxColour mc_bg     = StateColor::darkModeColorFor(*wxWHITE);
-    const wxColour mc_border = StateColor::darkModeColorFor(wxColour("#DBDBDB")); // same color with filament combo box border
-    const wxColour mc_text   = StateColor::darkModeColorFor(wxColour("#262E30"));
-    const wxColour mc_dim    = StateColor::darkModeColorFor(wxColour("#ACACAC"));
+    const int swatch_sz = FromDIP(20);
 
     auto& project_config = wxGetApp().preset_bundle->project_config;
     auto mixed_indices = plater->mixed_filament_config_indices();
@@ -4418,54 +4760,17 @@ void Sidebar::update_mixed_filament_list()
         }
     }
 
+    std::vector<MixedFilamentGrid::Row> rows;
     if (has_mixed) {
-        auto* left_col  = p->m_sizer_mixed_filaments->GetItem(size_t(0))->GetSizer();
-        auto* right_col = p->m_sizer_mixed_filaments->GetItem(size_t(1))->GetSizer();
-        left_col->Clear(true);
-        right_col->Clear(true);
-
         std::vector<std::string> physical_colors;
         if (colours_opt) {
             for (size_t i = 0; i < num_physical && i < colours_opt->values.size(); ++i)
                 physical_colors.push_back(colours_opt->values[i]);
         }
 
-        auto make_swatch_panel = [this](wxWindow* parent, const wxColour& col, unsigned int num) -> wxPanel* {
-            int swatch_sz = FromDIP(20);
-            auto* panel = new wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(swatch_sz, swatch_sz));
-            panel->SetMinSize(wxSize(swatch_sz, swatch_sz));
-            bool is_dark = wxGetApp().dark_mode();
-            panel->Bind(wxEVT_PAINT, [panel, col, num, is_dark](wxPaintEvent&) {
-                wxPaintDC dc(panel);
-                wxSize sz = panel->GetClientSize();
-                dc.SetBackground(wxBrush(col));
-                dc.Clear();
-                if (!is_dark && col.Red() > 224 && col.Green() > 224 && col.Blue() > 224) {
-                    dc.SetPen(wxPen(wxColour(130, 130, 128), 1));
-                    dc.SetBrush(*wxTRANSPARENT_BRUSH);
-                    dc.DrawRectangle(0, 0, sz.GetWidth(), sz.GetHeight());
-                }
-                if (is_dark && col.Red() < 45 && col.Green() < 45 && col.Blue() < 45) {
-                    dc.SetPen(wxPen(wxColour(207, 207, 207), 1));
-                    dc.SetBrush(*wxTRANSPARENT_BRUSH);
-                    dc.DrawRectangle(0, 0, sz.GetWidth(), sz.GetHeight());
-                }
-                wxString txt = wxString::Format("%u", num);
-                dc.SetFont(::Label::Body_14);
-                wxSize txt_sz = dc.GetTextExtent(txt);
-                dc.SetTextForeground(col.GetLuminance() > 0.5 ? wxColour(50, 58, 61) : *wxWHITE);
-                dc.DrawText(txt, (sz.GetWidth() - txt_sz.GetWidth()) / 2,
-                                 (sz.GetHeight() - txt_sz.GetHeight()) / 2);
-            });
-            return panel;
-        };
-
+        rows.reserve(mixed_indices.size());
         for (size_t i = 0; i < mixed_indices.size(); ++i) {
             size_t cfg_idx = mixed_indices[i];
-            auto* combo_and_btn_sizer = new wxBoxSizer(wxHORIZONTAL);
-            
-            if (i == 0 || i % 2 == 0) // dont add left margin for right column items so all horizontal margins will be equal like on filaments section
-                combo_and_btn_sizer->AddSpacer(FromDIP(SidebarProps::ContentMargin()));
 
             // Parse components and ratios from config strings (supports 2-N components)
             std::vector<unsigned int> comp_ids;
@@ -4526,63 +4831,19 @@ void Sidebar::update_mixed_filament_list()
                     gradient_direction = (v0 > v1) ? 0 : 1;
             }
 
-            std::string mix_color_str = (colours_opt && cfg_idx < colours_opt->values.size())
-                ? colours_opt->values[cfg_idx] : "#888888";
-            wxColour mix_col(mix_color_str);
-            unsigned int mix_num = (unsigned int)(cfg_idx + 1);
-
+            MixedFilamentGrid::Row row;
+            row.number   = (unsigned int)(cfg_idx + 1);
+            row.colour   = wxColour((colours_opt && cfg_idx < colours_opt->values.size()) ? colours_opt->values[cfg_idx] : "#888888");
+            row.broken   = is_broken;
+            row.gradient = is_gradient;
             // The swatch fades bottom to top over the model's height, sampled the same way
             // the slicer builds the sublayers, so it matches the editor's Effect Preview. The
             // ramp comes back empty for every slot that is not a two component gradient mix.
-            const int swatch_sz = FromDIP(20);
-            const std::vector<wxColour> gradient_ramp = mixed_gradient_ramp(project_config, cfg_idx, swatch_sz);
+            row.ramp = mixed_gradient_ramp(project_config, cfg_idx, swatch_sz);
 
-            if (!gradient_ramp.empty()) {
-                auto* grad_panel = new wxPanel(p->m_panel_mixed_content, wxID_ANY,
-                                               wxDefaultPosition, wxSize(swatch_sz, swatch_sz));
-                grad_panel->SetMinSize(wxSize(swatch_sz, swatch_sz));
-                grad_panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
-                grad_panel->Bind(wxEVT_PAINT, [grad_panel, gradient_ramp, mix_num](wxPaintEvent&) {
-                    wxBufferedPaintDC dc(grad_panel);
-                    wxSize sz = grad_panel->GetClientSize();
-                    fill_gradient_ramp_rect(dc, wxRect(0, 0, sz.GetWidth(), sz.GetHeight()), gradient_ramp);
-                    wxString txt = wxString::Format("%u", mix_num);
-                    dc.SetFont(::Label::Body_14);
-                    wxSize txt_sz = dc.GetTextExtent(txt);
-                    // The number sits at the swatch's middle, so take its contrast from the
-                    // colour printed at mid height rather than from either endpoint.
-                    dc.SetTextForeground(gradient_ramp[gradient_ramp.size() / 2].GetLuminance() > 0.5 ? wxColour(50, 58, 61) : *wxWHITE);
-                    dc.DrawText(txt, (sz.GetWidth() - txt_sz.GetWidth()) / 2,
-                                     (sz.GetHeight() - txt_sz.GetHeight()) / 2);
-                });
-                grad_panel->Bind(wxEVT_LEFT_UP, [this, i](wxMouseEvent&) { edit_mixed_filament(i); }); // ORCA also open edit color dialog with clicking swatch
-                combo_and_btn_sizer->Add(grad_panel, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(SidebarProps::ElementSpacing()) - FromDIP(2)); // ElementSpacing - 2 (from combo box))
-            } else {
-                auto swatch_panel = make_swatch_panel(p->m_panel_mixed_content, mix_col, mix_num);
-                swatch_panel->Bind(wxEVT_LEFT_UP, [this, i](wxMouseEvent&) { edit_mixed_filament(i); }); // ORCA also open edit color dialog with clicking swatch
-                combo_and_btn_sizer->Add(swatch_panel, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(SidebarProps::ElementSpacing()) - FromDIP(2)); // ElementSpacing - 2 (from combo box))
-            }
-
-            auto* content_panel = new wxPanel(p->m_panel_mixed_content, wxID_ANY);
-            content_panel->SetBackgroundColour(mc_bg);
-            content_panel->SetBackgroundStyle(wxBG_STYLE_PAINT);
-
-            // Pre-compute all values the paint lambda needs (avoid capturing `this` for FromDIP)
-            int cp_pad        = FromDIP(4);
-            int cp_swatch_sz  = FromDIP(20);
-            int cp_sep_margin = FromDIP(3);
-            int cp_pct_left   = FromDIP(2);
-            int cp_gap        = FromDIP(2);
-            int cp_pct_gap    = FromDIP(4);
-            bool cp_is_dark   = wxGetApp().dark_mode();
-
-            // Build per-component colour list for the lambda
+            // Per-component colours
             std::vector<wxColour> cp_colours;
             std::vector<bool>     cp_valid;
-            std::vector<unsigned int> cp_ids = comp_ids;
-            std::vector<int>          cp_ratios = comp_ratios;
-            bool cp_is_gradient = is_gradient;
-            int  cp_gradient_dir = gradient_direction;
             for (size_t ci = 0; ci < comp_ids.size(); ++ci) {
                 bool valid = (comp_ids[ci] >= 1 && comp_ids[ci] <= physical_colors.size());
                 cp_valid.push_back(valid);
@@ -4590,223 +4851,31 @@ void Sidebar::update_mixed_filament_list()
             }
 
             // Reorder for gradient display: from -> to
-            std::vector<unsigned int> draw_ids;
-            std::vector<int>          draw_ratios;
-            std::vector<wxColour>     draw_colours;
-            std::vector<bool>         draw_valid;
-            if (cp_is_gradient && cp_ids.size() == 2) {
-                int fi = (cp_gradient_dir == 0) ? 0 : 1;
+            if (is_gradient && comp_ids.size() == 2) {
+                int fi = (gradient_direction == 0) ? 0 : 1;
                 int ti = 1 - fi;
-                draw_ids     = { cp_ids[fi], cp_ids[ti] };
-                draw_ratios  = { cp_ratios.size() > (size_t)fi ? cp_ratios[fi] : 0,
-                                 cp_ratios.size() > (size_t)ti ? cp_ratios[ti] : 0 };
-                draw_colours = { cp_colours[fi], cp_colours[ti] };
-                draw_valid   = { cp_valid[fi], cp_valid[ti] };
+                row.ids     = { comp_ids[fi], comp_ids[ti] };
+                row.ratios  = { comp_ratios.size() > (size_t)fi ? comp_ratios[fi] : 0,
+                                comp_ratios.size() > (size_t)ti ? comp_ratios[ti] : 0 };
+                row.colours = { cp_colours[fi], cp_colours[ti] };
+                row.valid   = { cp_valid[fi], cp_valid[ti] };
             } else {
-                draw_ids     = cp_ids;
-                draw_ratios  = cp_ratios;
-                draw_colours = cp_colours;
-                draw_valid   = cp_valid;
+                row.ids     = comp_ids;
+                row.ratios  = comp_ratios;
+                row.colours = cp_colours;
+                row.valid   = cp_valid;
             }
-
-            content_panel->Bind(wxEVT_PAINT, [content_panel, mc_bg, mc_border, mc_text, mc_dim,
-                                               cp_pad, cp_swatch_sz, cp_sep_margin, cp_pct_left,
-                                               cp_gap, cp_pct_gap, cp_is_dark,
-                                               cp_is_gradient,
-                                               draw_ids, draw_ratios, draw_colours, draw_valid](wxPaintEvent&) {
-                wxBufferedPaintDC dc(content_panel);
-                wxSize sz = content_panel->GetClientSize();
-
-                dc.SetBackground(wxBrush(StaticBox::GetParentBackgroundColor(content_panel->GetParent())));
-                dc.Clear();
-                if (sz.GetWidth() < 2 || sz.GetHeight() < 2)
-                    return;
-                {
-                    wxGCDC gdc(dc);
-                    wxDC* border_dc = gdc.IsOk() ? static_cast<wxDC*>(&gdc) : &dc;
-                    const int border_width = 1;
-                    border_dc->SetBrush(wxBrush(mc_bg));
-                    border_dc->SetPen(wxPen(mc_border, border_width));
-                    border_dc->DrawRoundedRectangle(0, 0, sz.GetWidth(), sz.GetHeight(),
-                                                    content_panel->FromDIP(StaticBox::InputCornerRadius) - border_width);
-                }
-
-                dc.SetFont(::Label::Body_13);
-                int x = cp_pad;
-                int y_swatch = (sz.GetHeight() - cp_swatch_sz) / 2;
-                int text_h = dc.GetTextExtent(wxT("A")).GetHeight();
-                int y_text = y_swatch + (cp_swatch_sz - text_h) / 2;
-                int avail = sz.GetWidth() - cp_pad;
-                wxString ellipsis = wxT("...");
-                int ellipsis_w = dc.GetTextExtent(ellipsis).GetWidth();
-
-                auto fits = [&](int needed) -> bool {
-                    return (x + needed) <= (avail - ellipsis_w);
-                };
-
-                size_t n = draw_ids.size();
-                for (size_t ci = 0; ci < n; ++ci) {
-                    // Separator: "+" or arrow
-                    if (ci > 0) {
-                        wxString sep = cp_is_gradient ? wxT("\u2192") : wxT("+");
-                        int sep_w = dc.GetTextExtent(sep).GetWidth() + cp_sep_margin * 2;
-                        if (!fits(sep_w + cp_swatch_sz)) {
-                            dc.SetTextForeground(mc_text);
-                            dc.DrawText(ellipsis, x, y_text);
-                            break;
-                        }
-                        dc.SetTextForeground(mc_text);
-                        dc.DrawText(sep, x + cp_sep_margin, y_text);
-                        x += sep_w;
-                    }
-
-                    // Swatch
-                    if (!fits(cp_swatch_sz)) {
-                        dc.SetTextForeground(mc_text);
-                        dc.DrawText(ellipsis, x, y_text);
-                        break;
-                    }
-
-                    if (draw_valid[ci]) {
-                        wxColour col = draw_colours[ci];
-                        dc.SetBrush(wxBrush(col));
-                        dc.SetPen(*wxTRANSPARENT_PEN);
-                        dc.DrawRectangle(x, y_swatch, cp_swatch_sz, cp_swatch_sz);
-                        if (!cp_is_dark && col.Red() > 224 && col.Green() > 224 && col.Blue() > 224) {
-                            dc.SetPen(wxPen(wxColour(130, 130, 128), 1));
-                            dc.SetBrush(*wxTRANSPARENT_BRUSH);
-                            dc.DrawRectangle(x, y_swatch, cp_swatch_sz, cp_swatch_sz);
-                        }
-                        if (cp_is_dark && col.Red() < 45 && col.Green() < 45 && col.Blue() < 45) {
-                            dc.SetPen(wxPen(wxColour(207, 207, 207), 1));
-                            dc.SetBrush(*wxTRANSPARENT_BRUSH);
-                            dc.DrawRectangle(x, y_swatch, cp_swatch_sz, cp_swatch_sz);
-                        }
-                        dc.SetFont(::Label::Body_14);
-                        wxString num = wxString::Format("%u", draw_ids[ci]);
-                        wxSize num_sz = dc.GetTextExtent(num);
-                        dc.SetTextForeground(col.GetLuminance() > 0.5 ? wxColour(50, 58, 61) : *wxWHITE);
-                        dc.DrawText(num, x + (cp_swatch_sz - num_sz.GetWidth()) / 2,
-                                         y_swatch + (cp_swatch_sz - num_sz.GetHeight()) / 2);
-                        dc.SetFont(::Label::Body_13);
-                    } else {
-                        dc.SetBrush(wxBrush(mc_bg));
-                        dc.SetPen(wxPen(mc_dim, 1));
-                        dc.DrawRectangle(x, y_swatch, cp_swatch_sz, cp_swatch_sz);
-                        wxString dash = wxT("\u2014");
-                        wxSize dash_sz = dc.GetTextExtent(dash);
-                        dc.SetTextForeground(mc_dim);
-                        dc.DrawText(dash, x + (cp_swatch_sz - dash_sz.GetWidth()) / 2,
-                                          y_swatch + (cp_swatch_sz - dash_sz.GetHeight()) / 2);
-                    }
-                    x += cp_swatch_sz + cp_gap;
-
-                    // Ratio text (skip for gradient)
-                    if (!cp_is_gradient) {
-                        int r = (ci < draw_ratios.size()) ? draw_ratios[ci] : 0;
-                        wxString pct = wxString::Format("%d%%", r);
-                        int pct_w = dc.GetTextExtent(pct).GetWidth();
-                        if (!fits(pct_w)) {
-                            dc.SetTextForeground(mc_text);
-                            dc.DrawText(ellipsis, x, y_text);
-                            break;
-                        }
-                        dc.SetTextForeground(mc_text);
-                        dc.DrawText(pct, x + cp_pct_left, y_text);
-                        x += pct_w + cp_pct_gap;
-                    }
-                }
-            });
 
             // Tooltip: always show full info
-            {
-                wxString tip;
-                for (size_t ci = 0; ci < draw_ids.size(); ++ci) {
-                    if (ci > 0) tip += cp_is_gradient ? wxT(" \u2192 ") : wxT(" + ");
-                    int r = (ci < draw_ratios.size()) ? draw_ratios[ci] : 0;
-                    tip += wxString::Format("%u (%d%%)", draw_ids[ci], r);
-                }
-                content_panel->SetToolTip(tip);
+            for (size_t ci = 0; ci < row.ids.size(); ++ci) {
+                if (ci > 0) row.tooltip += row.gradient ? wxT(" → ") : wxT(" + ");
+                int r = (ci < row.ratios.size()) ? row.ratios[ci] : 0;
+                row.tooltip += wxString::Format("%u (%d%%)", row.ids[ci], r);
             }
-
-            // Repaint on resize so truncation updates
-            content_panel->Bind(wxEVT_SIZE, [content_panel](wxSizeEvent& e) {
-                content_panel->Refresh();
-                e.Skip();
-            });
-
-            content_panel->SetCursor(wxCursor(wxCURSOR_HAND));
-            size_t panel_idx = i;
-            content_panel->Bind(wxEVT_LEFT_UP, [this, panel_idx](wxMouseEvent&) { edit_mixed_filament(panel_idx); });
-
-            combo_and_btn_sizer->Add(content_panel, 1, wxALL | wxEXPAND, FromDIP(2))->SetMinSize({-1, FromDIP(30)});
-
-            auto* menu_btn = new ScalableButton(p->m_panel_mixed_content, wxID_ANY,
-                is_broken ? "error" : "menu_filament");
-            menu_btn->SetToolTip(is_broken ? _L("Mixed filament has broken component references") : _L("Edit / Delete / Merge"));
-            menu_btn->Bind(wxEVT_BUTTON, [this, panel_idx, cfg_idx](wxCommandEvent&) {
-                wxMenu menu;
-
-                auto* edit_item = menu.Append(wxID_ANY, _L("Edit"));
-                menu.Bind(wxEVT_MENU, [this, panel_idx](wxCommandEvent&) {
-                    edit_mixed_filament(panel_idx);
-                }, edit_item->GetId());
-
-                wxMenu* sub_menu = new wxMenu();
-                std::vector<wxBitmap*> icons = get_extruder_color_icons(true);
-                int filaments_cnt = icons.size();
-                for (int j = 0; j < filaments_cnt; ++j) {
-                    if ((size_t)j == cfg_idx)
-                        continue;
-
-                    wxString item_name;
-                    bool is_target_mixed = wxGetApp().preset_bundle->is_mixed_filament(j);
-                    if (is_target_mixed) {
-                        item_name = wxString::Format(_L("Filament %d"), j + 1);
-                    } else {
-                        auto preset = wxGetApp().preset_bundle->filaments.find_preset(
-                            wxGetApp().preset_bundle->filament_presets[j]);
-                        item_name = preset ? from_u8(preset->label(false))
-                                           : wxString::Format(_L("Filament %d"), j + 1);
-                    }
-
-                    auto* mi = new wxMenuItem(sub_menu, wxID_ANY, item_name);
-#ifndef __linux__
-                    mi->SetBitmap(*icons[j]);
-#endif
-                    sub_menu->Append(mi);
-                    sub_menu->Bind(wxEVT_MENU, [this, cfg_idx, j](wxCommandEvent&) {
-                        change_filament(cfg_idx, j);
-                    }, mi->GetId());
-                }
-                if (filaments_cnt > 1)
-                    menu.AppendSubMenu(sub_menu, _L("Merge with"));
-                else
-                    delete sub_menu;
-
-                menu.AppendSeparator(); // ORCA use seperator for reducing accidental clicks to delete
-
-                // ORCA use delete item on end of menu to prevent accidental clicks. clicking to submenus(merge) already not allowed by OS
-                auto* del_item = menu.Append(wxID_ANY, _L("Delete"));
-                menu.Bind(wxEVT_MENU, [this, panel_idx](wxCommandEvent&) {
-                    delete_mixed_filament_at(panel_idx);
-                }, del_item->GetId());
-
-                popup_menu(*this, menu);
-            });
-            combo_and_btn_sizer->Add(menu_btn, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(SidebarProps::ElementSpacing()) - FromDIP(2)); // ElementSpacing - 2 (from combo box))
-
-            combo_and_btn_sizer->Add(FromDIP(SidebarProps::ContentMargin()), 0, 0, 0, 0);
-
-            int side = i % 2;
-            auto* col = (side == 0) ? left_col : right_col;
-            if (side == 1 && i > 1) col->Remove(i / 2);
-            col->Add(combo_and_btn_sizer, 1, wxEXPAND);
-            if (side == 0 && i > 0) {
-                right_col->AddStretchSpacer(1);
-            }
+            rows.push_back(std::move(row));
         }
     }
+    p->m_mixed_grid->set_rows(std::move(rows));
 
     recalc_filament_scroll_sizes();
 

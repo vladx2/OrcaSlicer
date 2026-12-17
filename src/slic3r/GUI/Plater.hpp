@@ -368,6 +368,8 @@ public:
     // number and the objects on it, and its colour becomes the components' blend.
     void apply_mixed_filament_edit(size_t cfg_idx, const MixedFilamentResult& result);
     void delete_mixed_filament_at(size_t idx);
+    // The Edit / Merge with / Delete menu of the mixed filament at `idx` in the mixed list, in filament slot `cfg_idx` (0-based).
+    void show_mixed_filament_menu(size_t idx, size_t cfg_idx);
     // Drops every mixed filament at once, after confirming. The texture displacement gizmo can create
     // one slot per colour in its palette, so clearing them one at a time is tedious.
     void remove_all_mixed_filaments();
