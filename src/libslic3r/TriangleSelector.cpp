@@ -2035,21 +2035,10 @@ void TriangleSelector::append_leaf_state(std::vector<bool> &bitstream, int state
     }
     bitstream.push_back(true);
     bitstream.push_back(true);
-    if (state <= 17) {
-        push_nibble(state - 3);
-    } else if (state <= 32) {
+    int value = state - 3;
+    for (; value >= 0b1111; value -= 0b1111)
         push_nibble(0b1111);
-        push_nibble(state - 18);
-    } else {
-        push_nibble(0b1111);
-        push_nibble(0b1111);
-        int value = state - 33;
-        do {
-            const int low = value & 0b111;
-            value >>= 3;
-            push_nibble(low | (value != 0 ? 0b1000 : 0));
-        } while (value != 0);
-    }
+    push_nibble(value);
 }
 
 bool TriangleSelector::read_leaf_state_tail(const std::vector<bool> &bitstream, size_t &ibit, int &state)
@@ -2062,30 +2051,21 @@ bool TriangleSelector::read_leaf_state_tail(const std::vector<bool> &bitstream, 
             nibble |= int(bitstream[ibit++]) << bit_idx;
         return true;
     };
-    int nibble = 0;
-    if (!read_nibble(nibble))
-        return false;
-    if (nibble != 0b1111) {
-        state = nibble + 3;
-        return true;
-    }
-    if (!read_nibble(nibble))
-        return false;
-    if (nibble != 0b1111) {
-        state = nibble + 18;
-        return true;
-    }
-    // Six nibbles carry 18 value bits, more than any state EnforcerBlockerType holds: a longer tail is malformed.
-    int value = 0;
-    for (int shift = 0;; shift += 3) {
-        if (shift >= 18 || !read_nibble(nibble))
+    // A run longer than any state EnforcerBlockerType holds is malformed, which also bounds the scan of a damaged stream.
+    constexpr int max_state = int(std::numeric_limits<std::underlying_type_t<EnforcerBlockerType>>::max());
+    int           value     = 3;
+    int           nibble    = 0;
+    for (;;) {
+        if (!read_nibble(nibble))
             return false;
-        value |= (nibble & 0b111) << shift;
-        if ((nibble & 0b1000) == 0)
+        if (nibble != 0b1111)
             break;
+        value += 0b1111;
+        if (value > max_state)
+            return false;
     }
-    state = value + 33;
-    return state <= int(std::numeric_limits<std::underlying_type_t<EnforcerBlockerType>>::max());
+    state = value + nibble;
+    return state <= max_state;
 }
 
 bool TriangleSelector::TriangleSplittingData::read_leaf_state_tail(int &ibit, int &state) const

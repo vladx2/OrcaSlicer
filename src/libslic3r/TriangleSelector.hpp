@@ -361,13 +361,11 @@ public:
     };
 
     // Leaf state encoding shared by serialize(), the readers and the 3MF color import. A leaf's two state
-    // bits hold states 0..2; 0b11 is followed by a tail of nibbles (LSB first):
-    //   3..17:  one nibble of (state - 3), 0..14
-    //   18..32: 0b1111, then one nibble of (state - 18), 0..14
-    //   33+:    0b1111, 0b1111, then (state - 33) in nibbles of 3 value bits (LSB first) and a high
-    //           continuation bit.
-    // Streams written for 32 states or fewer are unchanged by the third form, which only follows the
-    // second 0b1111 that no earlier writer emitted.
+    // bits hold states 0..2; 0b11 is followed by a tail of nibbles (LSB first): one 0b1111 for every 15 in
+    // (state - 3), then the remainder, 0..14. States 3..17 take one nibble and 18..32 two, as every earlier
+    // writer stored them; past 32 the run of 0b1111 grows, which is how Bambu Studio stores its mixed
+    // filaments, so projects with paint past 32 read the same in both. The tail grows by a nibble every
+    // 15 states.
     // Appends a leaf's two state bits and its tail. The two split bits must already be in the stream.
     static void append_leaf_state(std::vector<bool> &bitstream, int state);
     // Reads the tail that follows a leaf's 0b11 state bits from bit index ibit, and advances ibit past it.

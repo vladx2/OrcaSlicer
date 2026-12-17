@@ -851,6 +851,43 @@ TEST_CASE("A project with malformed paint data loads without the damaged facet",
     REQUIRE(selector.num_facets(EnforcerBlockerType::Extruder3) == 1);
 }
 
+TEST_CASE("Paint on filaments past 32 survives a project round trip in Bambu Studio's encoding", "[3mf]")
+{
+    // Triangle 0 on filament 300, triangle 1 on filament 41, triangle 2 split between filaments 7 and 40.
+    ScopedTemporaryFile temp(".3mf");
+    Model               source;
+    ModelObject*        object = source.add_object();
+    ModelVolume*        volume = object->add_volume(make_cube(10., 10., 10.));
+    object->add_instance();
+    FacetsAnnotation& paint = volume->mmu_segmentation_facets;
+    // Bambu Studio writes a leaf past state 17 as 0b11, one 0b1111 for every 15 in (state - 3), then the remainder.
+    const std::string filament_300 = "C" + std::string(19, 'F') + "C"; // 297 = 19 * 15 + 12
+    const std::string filament_41  = "8FFC";                          // 38 = 2 * 15 + 8
+    const std::string split        = "7FFC4C1";                       // One split side; a leaf of 7; a leaf of 40.
+    paint.set_triangle_from_string(0, filament_300);
+    paint.set_triangle_from_string(1, filament_41);
+    paint.set_triangle_from_string(2, split);
+    paint.shrink_to_fit();
+    for (const int state : {7, 40, 41, 300})
+        REQUIRE(paint.get_data().used_states[size_t(state)]);
+    store_project(source, temp.string(), SaveStrategy::Zip64 | SaveStrategy::Silence);
+
+    // The project stores the paint as written, so Bambu Studio reads the same states from it.
+    for (const std::string& stored : {filament_300, filament_41, split})
+        CHECK(replace_in_3mf_entry(temp.string(), ".model", "paint_color=\"" + stored + "\"", "paint_color=\"" + stored + "\""));
+
+    ScopedTemporaryDir backup_dir("orca_paint_past_32");
+    Model              model;
+    REQUIRE(load_project(temp.string(), model, backup_dir));
+    REQUIRE(model.objects.size() == 1);
+    const FacetsAnnotation& loaded = model.objects.front()->volumes.front()->mmu_segmentation_facets;
+    CHECK(loaded.get_triangle_as_string(0) == filament_300);
+    CHECK(loaded.get_triangle_as_string(1) == filament_41);
+    CHECK(loaded.get_triangle_as_string(2) == split);
+    for (const int state : {7, 40, 41, 300})
+        CHECK(loaded.get_data().used_states[size_t(state)]);
+}
+
 // Paints `triangles` of `volume` on texture displacement layer slot `slot`.
 static void paint_texture_slot(ModelVolume& volume, int slot, std::initializer_list<int> triangles)
 {

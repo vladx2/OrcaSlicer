@@ -143,16 +143,17 @@ TEST_CASE("Extruder states above 17 are encoded in a second nibble", "[TriangleS
     REQUIRE(nibble_at(bitstream, 2) == state - 18);
 }
 
-// States above 32 follow a second 0b1111, which no writer emitted before, with (state-33) in nibbles
-// of three value bits and a continuation bit. Streams of 32 states or fewer are unchanged by it.
-TEST_CASE("Extruder states above 32 are encoded in a variable-length tail", "[TriangleSelector]")
+// Past 32 the run of 0b1111 nibbles grows, one for every 15 in (state-3), before the remainder: Bambu Studio stores
+// its mixed filaments this way, and streams of 32 states or fewer are unchanged by it.
+TEST_CASE("Extruder states above 32 continue the run of 0b1111 nibbles", "[TriangleSelector]")
 {
-    struct Case { int state; std::vector<int> tail; };
+    struct Case { int state; size_t runs; int remainder; };
     const auto c = GENERATE(values<Case>({
-        {33, {0}},
-        {40, {7}},
-        {41, {0b1000, 1}},
-        {int(EnforcerBlockerType::ExtruderMax), {0b1000 | 7, 0b1000 | 3, 7}}, // 479 = 7 + 3*8 + 7*64
+        {33, 2, 0},
+        {41, 2, 8},
+        {47, 2, 14},
+        {48, 3, 0},
+        {int(EnforcerBlockerType::ExtruderMax), 33, 14}, // 512 - 3 = 33 * 15 + 14
     }));
 
     TriangleSelector selector(test_mesh());
@@ -160,12 +161,11 @@ TEST_CASE("Extruder states above 32 are encoded in a variable-length tail", "[Tr
     const std::vector<bool> bitstream = selector.serialize().bitstream;
 
     INFO("Extruder " << c.state);
-    REQUIRE(bitstream.size() == 4 * (3 + c.tail.size()));
+    REQUIRE(bitstream.size() == 4 * (2 + c.runs));
     REQUIRE(nibble_at(bitstream, 0) == 0b1100);
-    REQUIRE(nibble_at(bitstream, 1) == 0b1111);
-    REQUIRE(nibble_at(bitstream, 2) == 0b1111);
-    for (size_t i = 0; i < c.tail.size(); ++i)
-        REQUIRE(nibble_at(bitstream, 3 + i) == c.tail[i]);
+    for (size_t i = 1; i <= c.runs; ++i)
+        REQUIRE(nibble_at(bitstream, i) == 0b1111);
+    REQUIRE(nibble_at(bitstream, 1 + c.runs) == c.remainder);
 }
 
 TEST_CASE("The leaf state encoding round-trips every state", "[TriangleSelector]")
@@ -196,7 +196,8 @@ TEST_CASE("Extruder states match their hex encoding", "[TriangleSelector]")
 {
     struct Case { const char *hex; int state; };
     const auto c = GENERATE(values<Case>({
-        {"8", 2}, {"0C", 3}, {"DC", 16}, {"EC", 17}, {"0FC", 18}, {"EFC", 32}, {"0FFC", 33}, {"7BFFFC", 512},
+        {"8", 2}, {"0C", 3}, {"DC", 16}, {"EC", 17}, {"0FC", 18}, {"EFC", 32}, {"0FFC", 33}, {"8FFC", 41},
+        {"0FFFC", 48}, {"EFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC", 512},
     }));
 
     // get_triangle_as_string emits the nibbles most significant first, so read the hex backwards.
@@ -254,6 +255,15 @@ TEST_CASE("A valid paint stream with nested splits round-trips bit for bit", "[T
     REQUIRE(restored.serialize() == data);
 }
 
+// A leaf whose run of 0b1111 nibbles adds up past the largest state EnforcerBlockerType holds.
+static std::vector<int> long_run_leaf()
+{
+    std::vector<int> nibbles{0b1100};
+    nibbles.insert(nibbles.end(), 65535 / 15 + 1, 0b1111);
+    nibbles.push_back(0);
+    return nibbles;
+}
+
 TEST_CASE("A truncated or malformed paint stream drops only the damaged triangle", "[TriangleSelector][Regression]")
 {
     struct Case { const char *name; std::vector<int> nibbles; };
@@ -261,9 +271,8 @@ TEST_CASE("A truncated or malformed paint stream drops only the damaged triangle
         {"three-side split missing two children", {0b0011, 0b1000, 0b1000}},
         {"leaf missing its state nibble",         {0b1100}},
         {"leaf missing its second state nibble",  {0b1100, 0b1111}},
-        {"leaf missing its variable-length tail", {0b1100, 0b1111, 0b1111}},
-        {"tail ending on a continuation nibble",  {0b1100, 0b1111, 0b1111, 0b1000}},
-        {"tail longer than any state",            {0b1100, 0b1111, 0b1111, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0x1}},
+        {"leaf whose run of 0b1111 runs out",     {0b1100, 0b1111, 0b1111}},
+        {"run longer than any state",             long_run_leaf()},
         {"splits nested past the end",            {0b0011, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF,
                                                     0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF, 0xF}},
         {"one-side split of the nonexistent side 3", {0b1101, 0b1000, 0b1000}},
@@ -317,7 +326,7 @@ static double painted_area(const TriangleMesh &mesh, const TriangleSelector::Tri
 }
 
 // Brush strokes cycling through every paint state over the sphere, deep enough to subdivide the facets.
-// States 18 and up are serialized with an extra nibble and states 33 and up with a variable-length tail, so
+// States 18 and up are serialized with one nibble of 0b1111 and states 33 and up with a longer run, so
 // they need covering too: an odd stride cycles through states from every encoding.
 static TriangleSelector::TriangleSplittingData brush_paint(const TriangleMesh &mesh, int strokes)
 {
