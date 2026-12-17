@@ -39,6 +39,7 @@ add_executable(${_TEST_NAME}_tests
     test_drop_oldest_queue.cpp
     test_frame_pacer.cpp
     test_gcodereader.cpp
+    test_thumbnail_data.cpp
     test_toolordering_nozzle_group.cpp
     test_parallel_for_first_error.cpp
     test_parallel_resolve.cpp

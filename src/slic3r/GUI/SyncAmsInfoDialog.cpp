@@ -3287,8 +3287,8 @@ void SyncAmsInfoDialog::change_default_normal(int old_filament_id, wxColour temp
                 unsigned char *origin_px   = (unsigned char *) data.pixels.data() + 4 * (rr + c);
                 unsigned char *new_px      = (unsigned char *) m_preview_thumbnail_data.pixels.data() + 4 * (rr + c);
                 if (origin_px[3] > 0 && m_edge_pixels[r * data.width + c] == false) {
-                    auto filament_id = 255 - no_light_px[3];
-                    if (filament_id >= m_cur_colors_in_thumbnail.size()) { continue; }
+                    const int filament_id = no_light_thumbnail_slot(no_light_px[3]);
+                    if (filament_id < 0 || size_t(filament_id) >= m_cur_colors_in_thumbnail.size()) { continue; }
                     wxColour temp_ams_color_in_loop = m_cur_colors_in_thumbnail[filament_id];
                     wxColour ams_color              = adjust_color_for_render(temp_ams_color_in_loop);
                     // change color

@@ -1,6 +1,7 @@
 #ifndef slic3r_ThumbnailData_hpp_
 #define slic3r_ThumbnailData_hpp_
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -29,6 +30,15 @@ struct ThumbnailData
         pixels = data.pixels;
     }
 };
+
+// The "no light" plate thumbnail records each pixel's filament slot (0-based) in its 8-bit alpha as 255 - slot, so the
+// print dialogs can recolor the plate for the filaments mapped to it. Slots from NO_LIGHT_THUMBNAIL_SLOTS on have no
+// code left: they get alpha 0, which records no slot, and readers leave those pixels as rendered.
+static constexpr int NO_LIGHT_THUMBNAIL_SLOTS = 255;
+// The alpha that records `slot`; a negative slot, a volume with no filament set, counts as the first.
+inline float no_light_thumbnail_alpha(int slot) { return slot < NO_LIGHT_THUMBNAIL_SLOTS ? float(255 - std::max(slot, 0)) / 255.f : 0.f; }
+// The slot that `alpha` records, or -1 when it records none.
+inline int no_light_thumbnail_slot(unsigned char alpha) { return alpha == 0 ? -1 : 255 - int(alpha); }
 
 //BBS: add plate id into thumbnail render logic
 using ThumbnailsList = std::vector<ThumbnailData>;

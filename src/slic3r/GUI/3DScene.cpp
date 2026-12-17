@@ -5,6 +5,7 @@
 #include <glad/gl.h>
 
 #include "3DScene.hpp"
+#include "libslic3r/GCode/ThumbnailData.hpp"
 #include "GLShader.hpp"
 #include "GUI_App.hpp"
 #include "GUI_Colors.hpp"
@@ -615,7 +616,7 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
                         if (brighten_selected)
                             new_color = brighten_color(new_color, 1.25f);
                         if (ban_light) {
-                            new_color[3] = (255 - color_idx)/255.0f;
+                            new_color[3] = no_light_thumbnail_alpha(color_idx);
                         }
                         m.set_color(new_color);
                         // shader->set_uniform("uniform_color", new_color);
@@ -628,7 +629,7 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
                         if (brighten_selected)
                             new_color = brighten_color(new_color, 1.25f);
                         if (ban_light) {
-                            new_color[3] = (255 - (idx - 1))/255.0f;
+                            new_color[3] = no_light_thumbnail_alpha(idx - 1);
                         }
                         m.set_color(new_color);
                         // shader->set_uniform("uniform_color", new_color);
@@ -639,7 +640,7 @@ void GLVolume::simple_render(GLShaderProgram* shader, ModelObjectPtrs& model_obj
                         if (brighten_selected)
                             new_color = brighten_color(new_color, 1.25f);
                         if (ban_light) {
-                            new_color[3] = (255 - 0) / 255.0f;
+                            new_color[3] = no_light_thumbnail_alpha(0);
                         }
                         m.set_color(new_color);
                         // shader->set_uniform("uniform_color", new_color);
