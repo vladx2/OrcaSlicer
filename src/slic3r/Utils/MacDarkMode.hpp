@@ -18,6 +18,13 @@ void WKWebView_evaluateJavaScript(void * web, wxString const & script, void (*ca
 // done(true, value), or done(false, why). The completion holds `done` alone, never the web view.
 void WKWebView_evaluateJavaScriptForResult(void * web, wxString const & script, std::function<void(bool, const std::string&)> done);
 void WKWebView_setTransparentBackground(void * web);
+// Every WKWebView takes a dropped file by loading it, so a file dropped on the Home tab reaches its
+// navigation handler and opens. A view marked here gets WebKit's own drag handling instead, and its page
+// receives dragenter, dragover and drop as in a browser.
+void WKWebView_setPageHandlesDrops(void * web);
+// For a view marked above: whether a navigation to `url` is WebKit loading a file just dropped on it,
+// which it does when the page does not take the drop. Veto it, or the file replaces the page.
+bool WKWebView_isDroppedFileLoad(void * web, wxString const & url);
 void WKWebView_force_display(void * web);
 double WKWebView_pageZoom(void * web);
 void WKWebView_setPageZoom(void * web, double zoom);

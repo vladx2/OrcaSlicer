@@ -5,6 +5,7 @@
 
 #include <string>
 #include "slic3r/GUI/Widgets/WebViewHostDialog.hpp"
+#include "slic3r/Utils/MacDarkMode.hpp"
 #include <wx/chartype.h>
 #include <wx/event.h>
 
@@ -46,12 +47,17 @@ WebDialog::WebDialog(wxWindow*          parent,
 
     if (wxWebView* wv = browser()) {
         wv->SetBackgroundColour(wxGetApp().get_window_default_clr());
+#ifdef __APPLE__
+        // Plugin dialogs handle their own file drops (dragenter/dragover/drop), as in any browser.
+        WKWebView_setPageHandlesDrops(wv->GetNativeBackend());
+#endif
         // Theme contract + plugin defaults + bridge are registered by the base
         // create_webview() via add_user_scripts(); nothing to add here.
         // Swap in the plugin HTML once the bootstrap page settles. Bind ERROR too so a
         // missing/blocked bootstrap resource (e.g. a packaged build) still triggers it.
         Bind(wxEVT_WEBVIEW_LOADED, &WebDialog::on_bootstrap_event, this, wv->GetId());
         Bind(wxEVT_WEBVIEW_ERROR, &WebDialog::on_bootstrap_event, this, wv->GetId());
+        Bind(wxEVT_WEBVIEW_NAVIGATING, &WebDialog::on_navigating, this, wv->GetId());
         Bind(wxEVT_WEBVIEW_NAVIGATED, &WebDialog::on_navigated, this, wv->GetId());
     }
     Bind(wxEVT_CLOSE_WINDOW, &WebDialog::on_close_window, this);
@@ -129,6 +135,18 @@ void WebDialog::on_bootstrap_event(wxWebViewEvent& event)
     }
     if (loaded)
         m_content_navigated = false;
+    event.Skip();
+}
+
+void WebDialog::on_navigating(wxWebViewEvent& event)
+{
+#ifdef __APPLE__
+    // A file dropped where the page did not take it: WebKit would show it in place of the page.
+    if (wxWebView* wv = browser(); wv && WKWebView_isDroppedFileLoad(wv->GetNativeBackend(), event.GetURL())) {
+        event.Veto();
+        return;
+    }
+#endif
     event.Skip();
 }
 
